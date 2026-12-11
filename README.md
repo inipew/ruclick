@@ -53,7 +53,7 @@ sudo modprobe uinput
 Create `/etc/udev/rules.d/80-ruclick-uinput.rules`:
 
 ```udev
-KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"
 ```
 
 ### Option 2: Dedicated `uinput` group
@@ -66,8 +66,10 @@ sudo usermod -aG uinput "$USER"
 ```
 
 ```udev
-KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="uinput", MODE="0660", OPTIONS+="static_node=uinput"
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="uinput", MODE="0660"
 ```
+
+*(If your setup requires permissions to be applied to the static node before the `uinput` module is loaded, you can append `, OPTIONS+="static_node=uinput"` to either rule after verifying it on your distribution.)*
 
 Reload udev rules (and log out/in if using group membership):
 
@@ -111,10 +113,10 @@ ruclick start --button left --interval 100ms --delay 2s
 - `1`: Runtime or `/dev/uinput` permission/device error.
 - `2`: Invalid CLI arguments, configuration, or duration.
 
-## Limitations
+## Limitations & Verification Scope
 
 - **Scheduling & jitter:** Standard Linux desktop scheduling and Wayland compositors are not real-time; actual intervals and the internal `5ms` hold duration may experience jitter under load.
-- **Compositor support:** Verified on Arch Linux with Hyprland (`0.57.2`). Universal compatibility across other Wayland compositors or X11 is not claimed without testing.
+- **Compositor support:** Automated `uinput` classification (`ID_INPUT_MOUSE=1`), `hyprctl devices` registration/removal, and kernel event readback (`BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE` with `0` `EV_REL` events) have been tested on Arch Linux with Hyprland (`0.57.2`). End-to-end GUI application behavior (moving the physical pointer during clicks, workspace switching, and 1,000-click runs inside target apps) remains a manual acceptance check. Universal compatibility across other Wayland compositors or X11 is not claimed without testing.
 - **Startup settling:** Includes a `200ms` cancellable settling delay after creating `/dev/uinput` so `udev` and the compositor can bind the virtual pointer before the first click.
 
 ## Troubleshooting
