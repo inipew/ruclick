@@ -1,0 +1,126 @@
+# ruclick
+
+Lightweight native Linux CLI autoclicker written in Rust using Linux `uinput`, designed and tested for **Hyprland on Wayland**.
+
+`ruclick` emits mouse-button press/release events (`left`, `right`, `middle`) at the compositor's current pointer position without reading coordinates, moving the pointer, or spawning external executables such as `ydotool`.
+
+## Features
+
+- Foreground CLI with `Ctrl+C` (`SIGINT`) graceful shutdown and automatic button-release recovery.
+- `left`, `right`, and `middle` mouse button support.
+- Monotonic-clock (`Instant`) absolute deadline scheduler with a no-burst missed-deadline policy.
+- Deterministic duration parsing (`us`, `ms`, `s`), minimum interval of `10ms`, and fixed `5ms` press-to-release hold duration.
+- Pure Rust `evdev` (`uinput`) backend with minimal `EV_KEY` + `BTN_*` capabilities.
+
+## Requirements
+
+- Linux kernel with the `uinput` module (`/dev/uinput`).
+- Write access to `/dev/uinput` (see [Permissions](#permissions)).
+- Rust `1.85+` (if building from source).
+
+## Installation
+
+### From source
+
+```bash
+cargo build --release
+install -Dm755 target/release/ruclick ~/.local/bin/ruclick
+```
+
+### Arch Linux (`PKGBUILD`)
+
+A local `PKGBUILD` is included in the repository root:
+
+```bash
+makepkg -si
+```
+
+## Permissions
+
+Running `ruclick` with `sudo` is **not** recommended. Instead, grant narrow access to `/dev/uinput` without adding your user to the broad `input` group (which exposes physical keyboard/mouse event devices).
+
+First, verify `/dev/uinput` exists and the kernel module is loaded:
+
+```bash
+ls -l /dev/uinput
+lsmod | grep uinput
+# If not loaded:
+sudo modprobe uinput
+```
+
+### Option 1: `uaccess` rule (recommended for local desktop sessions)
+
+Create `/etc/udev/rules.d/80-ruclick-uinput.rules`:
+
+```udev
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+```
+
+### Option 2: Dedicated `uinput` group
+
+Create a dedicated `uinput` group, add your user to it, and create `/etc/udev/rules.d/80-ruclick-uinput.rules`:
+
+```bash
+sudo groupadd -r uinput
+sudo usermod -aG uinput "$USER"
+```
+
+```udev
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="uinput", MODE="0660", OPTIONS+="static_node=uinput"
+```
+
+Reload udev rules (and log out/in if using group membership):
+
+```bash
+sudo udevadm control --reload-rules
+sudo udevadm trigger --sysname-match=uinput
+```
+
+## Usage
+
+```bash
+# Show help or version
+ruclick --help
+ruclick --version
+
+# Left click every 100 ms until Ctrl+C
+ruclick start --button left --interval 100ms
+
+# Right click every 500 ms
+ruclick start --button right --interval 500ms
+
+# Middle click 100 times
+ruclick start --button middle --interval 200ms --count 100
+
+# Wait 2 seconds before the first click
+ruclick start --button left --interval 100ms --delay 2s
+```
+
+### Options (`ruclick start`)
+
+| Option | Default | Description |
+|---|---|---|
+| `--button` | `left` | Mouse button: `left`, `right`, or `middle` |
+| `--interval` | `100ms` | Target time between click starts (`>= 10ms`; units: `us`, `ms`, `s`) |
+| `--count` | Unlimited | Finite click count (`>= 1`; omit for unlimited until `Ctrl+C`) |
+| `--delay` | `0ms` | User wait before the first click, after virtual device settling |
+
+### Exit Codes
+
+- `0`: Normal completion or graceful `Ctrl+C` stop.
+- `1`: Runtime or `/dev/uinput` permission/device error.
+- `2`: Invalid CLI arguments, configuration, or duration.
+
+## Limitations
+
+- **Scheduling & jitter:** Standard Linux desktop scheduling and Wayland compositors are not real-time; actual intervals and the internal `5ms` hold duration may experience jitter under load.
+- **Compositor support:** Verified on Arch Linux with Hyprland (`0.57.2`). Universal compatibility across other Wayland compositors or X11 is not claimed without testing.
+- **Startup settling:** Includes a `200ms` cancellable settling delay after creating `/dev/uinput` so `udev` and the compositor can bind the virtual pointer before the first click.
+
+## Troubleshooting
+
+- **`uinput device not found at '/dev/uinput'`**: Run `sudo modprobe uinput` (or configure `/etc/modules-load.d/uinput.conf`).
+- **`permission denied accessing '/dev/uinput'`**: Configure one of the udev rules in [Permissions](#permissions) and reload `udevadm`.
+- **Running tests**:
+  - `cargo test` runs all unit, CLI, scheduler, and controller tests without requiring `/dev/uinput`.
+  - `cargo test --test uinput -- --ignored` runs Linux `/dev/uinput` integration tests.
