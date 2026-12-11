@@ -1,0 +1,13 @@
+[package]
+name = "ruclick"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Lightweight native Linux CLI autoclicker using uinput"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+evdev = "0.13.2"
+thiserror = "2"
