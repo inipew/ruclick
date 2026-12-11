@@ -138,14 +138,29 @@ mod tests {
 
     #[test]
     fn reject_invalid_durations() {
-        for bad in ["", "   ", "-10ms", "+10ms", "100", "1.5s", "10m", "ms", "99999999999999999999999ms"] {
-            assert!(matches!(parse_duration(bad), Err(RuclickError::InvalidDuration(_))), "expected InvalidDuration for {bad:?}");
+        for bad in [
+            "",
+            "   ",
+            "-10ms",
+            "+10ms",
+            "100",
+            "1.5s",
+            "10m",
+            "ms",
+            "99999999999999999999999ms",
+        ] {
+            assert!(
+                matches!(parse_duration(bad), Err(RuclickError::InvalidDuration(_))),
+                "expected InvalidDuration for {bad:?}"
+            );
         }
     }
 
     #[test]
     fn validate_valid_config() {
-        let cfg = ClickConfig::from_start_args(&start_args(ButtonArg::Right, "10ms", Some(5), "0ms")).unwrap();
+        let cfg =
+            ClickConfig::from_start_args(&start_args(ButtonArg::Right, "10ms", Some(5), "0ms"))
+                .unwrap();
         assert_eq!(cfg.button, MouseButton::Right);
         assert_eq!(cfg.interval, Duration::from_millis(10));
         assert_eq!(cfg.count, Some(NonZeroU64::new(5).unwrap()));
@@ -154,22 +169,29 @@ mod tests {
 
     #[test]
     fn validate_unlimited_count_when_omitted() {
-        let cfg = ClickConfig::from_start_args(&start_args(ButtonArg::Middle, "100ms", None, "2s")).unwrap();
+        let cfg = ClickConfig::from_start_args(&start_args(ButtonArg::Middle, "100ms", None, "2s"))
+            .unwrap();
         assert_eq!(cfg.count, None);
         assert_eq!(cfg.delay, Duration::from_secs(2));
     }
 
     #[test]
     fn reject_zero_count() {
-        let err = ClickConfig::from_start_args(&start_args(ButtonArg::Left, "100ms", Some(0), "0ms")).unwrap_err();
+        let err =
+            ClickConfig::from_start_args(&start_args(ButtonArg::Left, "100ms", Some(0), "0ms"))
+                .unwrap_err();
         assert!(matches!(err, RuclickError::InvalidConfig(_)));
     }
 
     #[test]
     fn reject_sub_minimum_interval() {
         for sub in ["0ms", "9ms", "9999us"] {
-            let err = ClickConfig::from_start_args(&start_args(ButtonArg::Left, sub, None, "0ms")).unwrap_err();
-            assert!(matches!(err, RuclickError::InvalidConfig(_)), "expected InvalidConfig for {sub:?}");
+            let err = ClickConfig::from_start_args(&start_args(ButtonArg::Left, sub, None, "0ms"))
+                .unwrap_err();
+            assert!(
+                matches!(err, RuclickError::InvalidConfig(_)),
+                "expected InvalidConfig for {sub:?}"
+            );
         }
     }
 }

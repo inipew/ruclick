@@ -13,9 +13,7 @@ fn inspect_device_classification(label: &str, include_rel_axes: bool) {
     // Give udev and Hyprland time to discover and classify the new device.
     thread::sleep(Duration::from_millis(250));
 
-    let nodes = mouse
-        .enumerate_device_nodes()
-        .expect("enumerate dev nodes");
+    let nodes = mouse.enumerate_device_nodes().expect("enumerate dev nodes");
     println!("[{label}] dev nodes: {nodes:?}");
     assert!(!nodes.is_empty(), "expected at least one event dev node");
 
@@ -73,4 +71,35 @@ fn emit_left_right_middle_press_release_and_shutdown() {
     }
 
     mouse.shutdown().expect("shutdown virtual mouse");
+}
+
+#[test]
+#[ignore = "requires /dev/uinput access on Linux"]
+fn drop_while_pressed_releases_and_cleans_up() {
+    let mut mouse = UinputMouse::create().expect("create virtual mouse");
+    thread::sleep(Duration::from_millis(200));
+    mouse.press(MouseButton::Left).expect("press left button");
+    drop(mouse);
+}
+
+#[test]
+#[ignore = "requires /dev/uinput access on Linux"]
+fn subprocess_stops_gracefully_on_sigint() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ruclick"))
+        .args(["start", "--button", "left", "--interval", "100ms"])
+        .spawn()
+        .expect("spawn ruclick");
+
+    thread::sleep(Duration::from_millis(300));
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(status.success());
+
+    let exit_status = child.wait().expect("wait for ruclick");
+    assert!(
+        exit_status.success(),
+        "expected graceful exit on SIGINT, got {exit_status:?}"
+    );
 }

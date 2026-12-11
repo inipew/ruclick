@@ -83,7 +83,9 @@ impl InputBackend for RecordingBackend {
     fn shutdown(&mut self) -> Result<(), RuclickError> {
         self.shutdowns += 1;
         if self.fail_shutdown {
-            return Err(RuclickError::ReleaseFailed("recovery release failed".into()));
+            return Err(RuclickError::ReleaseFailed(
+                "recovery release failed".into(),
+            ));
         }
         Ok(())
     }

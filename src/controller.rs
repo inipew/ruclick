@@ -149,7 +149,10 @@ mod tests {
     #[test]
     fn wait_timeout_completes_when_not_cancelled() {
         let signal = CancelSignal::new();
-        assert_eq!(signal.wait_timeout(Duration::from_millis(5)), WaitOutcome::Completed);
+        assert_eq!(
+            signal.wait_timeout(Duration::from_millis(5)),
+            WaitOutcome::Completed
+        );
         assert!(!signal.is_cancelled());
     }
 
@@ -170,7 +173,10 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(outcome, WaitOutcome::Cancelled);
         assert!(signal.is_cancelled());
-        assert!(elapsed < Duration::from_secs(1), "wait did not wake promptly: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "wait did not wake promptly: {elapsed:?}"
+        );
     }
 
     #[test]

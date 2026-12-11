@@ -10,10 +10,14 @@ pub enum RuclickError {
     #[error("invalid duration: {0}")]
     InvalidDuration(String),
 
-    #[error("uinput device not found at '{path}'; ensure the uinput kernel module is loaded (e.g., `sudo modprobe uinput`)")]
+    #[error(
+        "uinput device not found at '{path}'; ensure the uinput kernel module is loaded (e.g., `sudo modprobe uinput`)"
+    )]
     UinputMissing { path: String },
 
-    #[error("permission denied accessing '{path}': {detail}; configure udev access (e.g., `uaccess` or a dedicated `uinput` group) instead of running as root")]
+    #[error(
+        "permission denied accessing '{path}': {detail}; configure udev access (e.g., `uaccess` or a dedicated `uinput` group) instead of running as root"
+    )]
     PermissionDenied { path: String, detail: String },
 
     #[error("failed to create virtual uinput device: {0}")]
