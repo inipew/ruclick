@@ -48,6 +48,7 @@ impl ClickConfig {
                 MIN_INTERVAL.as_millis()
             )));
         }
+        ensure_instant_representable("interval", interval)?;
 
         let count = match args.count {
             Some(0) => {
@@ -60,6 +61,7 @@ impl ClickConfig {
         };
 
         let delay = parse_duration(&args.delay)?;
+        ensure_instant_representable("delay", delay)?;
 
         Ok(Self {
             button: args.button.into(),
@@ -68,6 +70,15 @@ impl ClickConfig {
             delay,
         })
     }
+}
+
+fn ensure_instant_representable(name: &str, duration: Duration) -> Result<(), RuclickError> {
+    if std::time::Instant::now().checked_add(duration).is_none() {
+        return Err(RuclickError::InvalidDuration(format!(
+            "{name} duration is too large to be represented by the system clock"
+        )));
+    }
+    Ok(())
 }
 
 /// Parses a deterministic duration string using `us`, `ms`, or `s` units.
@@ -193,5 +204,26 @@ mod tests {
                 "expected InvalidConfig for {sub:?}"
             );
         }
+    }
+
+    #[test]
+    fn reject_extreme_durations_that_overflow_instant() {
+        let err_delay = ClickConfig::from_start_args(&start_args(
+            ButtonArg::Left,
+            "100ms",
+            None,
+            "18446744073709551615s",
+        ))
+        .unwrap_err();
+        assert!(matches!(err_delay, RuclickError::InvalidDuration(_)));
+
+        let err_interval = ClickConfig::from_start_args(&start_args(
+            ButtonArg::Left,
+            "18446744073709551615s",
+            None,
+            "0ms",
+        ))
+        .unwrap_err();
+        assert!(matches!(err_interval, RuclickError::InvalidDuration(_)));
     }
 }

@@ -27,6 +27,8 @@ fn invalid_cli_configs_return_exit_code_2() {
         vec!["start", "--interval", "5ms"],
         vec!["start", "--interval", "-10ms"],
         vec!["start", "--delay", "abc"],
+        vec!["start", "--delay", "18446744073709551615s"],
+        vec!["start", "--interval", "18446744073709551615s"],
         vec!["start", "--button", "invalid"],
     ] {
         let out = ruclick_bin().args(&args).output().expect("run ruclick");

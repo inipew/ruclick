@@ -8,7 +8,7 @@ use crate::input::InputBackend;
 /// Minimal monotonic clock and cancellable wait abstraction for deterministic testing.
 pub trait Clock {
     fn now(&self) -> Instant;
-    fn wait_timeout(&self, duration: Duration) -> WaitOutcome;
+    fn wait_timeout(&self, duration: Duration) -> Result<WaitOutcome, RuclickError>;
 }
 
 /// Production clock backed by `std::time::Instant` and `CancelSignal`.
@@ -27,7 +27,7 @@ impl Clock for SystemClock<'_> {
         Instant::now()
     }
 
-    fn wait_timeout(&self, duration: Duration) -> WaitOutcome {
+    fn wait_timeout(&self, duration: Duration) -> Result<WaitOutcome, RuclickError> {
         self.cancel.wait_timeout(duration)
     }
 }
@@ -41,25 +41,37 @@ pub struct RunSummary {
 
 /// Computes the next future deadline aligned to `interval`, skipping any missed slots
 /// so delayed execution never produces catch-up bursts.
-pub fn next_deadline(current_deadline: Instant, interval: Duration, now: Instant) -> Instant {
-    let candidate = current_deadline + interval;
+pub fn next_deadline(
+    current_deadline: Instant,
+    interval: Duration,
+    now: Instant,
+) -> Result<Instant, RuclickError> {
+    let candidate = current_deadline.checked_add(interval).ok_or_else(|| {
+        RuclickError::InvalidDuration("scheduler deadline overflows monotonic clock".to_string())
+    })?;
     if candidate > now {
-        return candidate;
+        return Ok(candidate);
     }
 
     let elapsed = now.saturating_duration_since(current_deadline);
     let interval_nanos = interval.as_nanos();
     if interval_nanos == 0 {
-        return now;
+        return Ok(now);
     }
 
     let steps = (elapsed.as_nanos() / interval_nanos) + 1;
-    u32::try_from(steps)
+    if let Some(aligned) = u32::try_from(steps)
         .ok()
         .and_then(|s| interval.checked_mul(s))
         .and_then(|delta| current_deadline.checked_add(delta))
         .filter(|&d| d > now)
-        .unwrap_or_else(|| now + interval)
+    {
+        return Ok(aligned);
+    }
+
+    now.checked_add(interval).ok_or_else(|| {
+        RuclickError::InvalidDuration("scheduler deadline overflows monotonic clock".to_string())
+    })
 }
 
 /// Executes the autoclick schedule until `count` is reached, cancelled, or an error occurs.
@@ -84,7 +96,8 @@ pub fn run_schedule<B: InputBackend, C: Clock>(
 
         let now = clock.now();
         if deadline > now
-            && clock.wait_timeout(deadline.saturating_duration_since(now)) == WaitOutcome::Cancelled
+            && clock.wait_timeout(deadline.saturating_duration_since(now))?
+                == WaitOutcome::Cancelled
         {
             return Ok(RunSummary {
                 clicks_completed,
@@ -92,8 +105,10 @@ pub fn run_schedule<B: InputBackend, C: Clock>(
             });
         }
 
-        // Check cancellation right before pressing (handles 0-duration waits).
-        if clock.wait_timeout(Duration::ZERO) == WaitOutcome::Cancelled {
+        // Best-effort non-atomic check: if cancellation has already been observed before
+        // initiating `press`, do not start a new click. If Ctrl+C arrives asynchronously
+        // after this check or during `press`, `release` is still attempted below.
+        if clock.wait_timeout(Duration::ZERO)? == WaitOutcome::Cancelled {
             return Ok(RunSummary {
                 clicks_completed,
                 cancelled: true,
@@ -102,7 +117,7 @@ pub fn run_schedule<B: InputBackend, C: Clock>(
 
         backend.press(config.button)?;
 
-        let hold_outcome = clock.wait_timeout(HOLD_DURATION);
+        let hold_outcome = clock.wait_timeout(HOLD_DURATION)?;
         backend.release(config.button)?;
         clicks_completed += 1;
 
@@ -122,6 +137,6 @@ pub fn run_schedule<B: InputBackend, C: Clock>(
             });
         }
 
-        deadline = next_deadline(deadline, config.interval, clock.now());
+        deadline = next_deadline(deadline, config.interval, clock.now())?;
     }
 }

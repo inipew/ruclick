@@ -101,16 +101,16 @@ impl Clock for FakeClock {
         self.origin + self.elapsed.get()
     }
 
-    fn wait_timeout(&self, duration: Duration) -> WaitOutcome {
+    fn wait_timeout(&self, duration: Duration) -> Result<WaitOutcome, RuclickError> {
         let call_idx = self.wait_calls.get() + 1;
         self.wait_calls.set(call_idx);
         self.waits.borrow_mut().push(duration);
         self.advance(duration);
 
         if self.cancel_on_wait == Some(call_idx) {
-            WaitOutcome::Cancelled
+            Ok(WaitOutcome::Cancelled)
         } else {
-            WaitOutcome::Completed
+            Ok(WaitOutcome::Completed)
         }
     }
 }
@@ -212,12 +212,19 @@ fn missed_deadlines_skip_slots_without_bursts() {
     let origin = Instant::now();
     let interval = Duration::from_millis(100);
     // Current deadline was 0ms, now is 350ms (missed 100ms, 200ms, 300ms).
-    let next = next_deadline(origin, interval, origin + Duration::from_millis(350));
+    let next = next_deadline(origin, interval, origin + Duration::from_millis(350)).unwrap();
     assert_eq!(next, origin + Duration::from_millis(400));
 
     // Exact boundary: now == 100ms -> next must be strictly in the future (200ms).
-    let next_exact = next_deadline(origin, interval, origin + Duration::from_millis(100));
+    let next_exact = next_deadline(origin, interval, origin + Duration::from_millis(100)).unwrap();
     assert_eq!(next_exact, origin + Duration::from_millis(200));
+}
+
+#[test]
+fn next_deadline_returns_error_on_overflow() {
+    let now = Instant::now();
+    let err = next_deadline(now, Duration::MAX, now).unwrap_err();
+    assert!(matches!(err, RuclickError::InvalidDuration(_)));
 }
 
 #[test]

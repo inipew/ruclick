@@ -33,15 +33,15 @@ impl Clock for FakeClock {
         self.origin + self.elapsed.get()
     }
 
-    fn wait_timeout(&self, duration: Duration) -> WaitOutcome {
+    fn wait_timeout(&self, duration: Duration) -> Result<WaitOutcome, RuclickError> {
         let idx = self.wait_calls.get() + 1;
         self.wait_calls.set(idx);
         self.waits.borrow_mut().push(duration);
         self.elapsed.set(self.elapsed.get() + duration);
         if self.cancel_on_wait == Some(idx) {
-            WaitOutcome::Cancelled
+            Ok(WaitOutcome::Cancelled)
         } else {
-            WaitOutcome::Completed
+            Ok(WaitOutcome::Completed)
         }
     }
 }

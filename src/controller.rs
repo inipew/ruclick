@@ -57,14 +57,20 @@ impl CancelSignal {
     }
 
     /// Waits for `duration` or until `cancel()` is called.
-    pub fn wait_timeout(&self, duration: Duration) -> WaitOutcome {
+    pub fn wait_timeout(&self, duration: Duration) -> Result<WaitOutcome, RuclickError> {
         if duration.is_zero() {
-            return if self.is_cancelled() {
+            return Ok(if self.is_cancelled() {
                 WaitOutcome::Cancelled
             } else {
                 WaitOutcome::Completed
-            };
+            });
         }
+
+        let deadline = Instant::now().checked_add(duration).ok_or_else(|| {
+            RuclickError::InvalidDuration(
+                "wait duration overflows monotonic clock Instant".to_string(),
+            )
+        })?;
 
         let (lock, cvar) = &*self.inner;
         let mut cancelled = match lock.lock() {
@@ -72,11 +78,10 @@ impl CancelSignal {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        let deadline = Instant::now() + duration;
         while !*cancelled {
             let now = Instant::now();
             if now >= deadline {
-                return WaitOutcome::Completed;
+                return Ok(WaitOutcome::Completed);
             }
             let remaining = deadline.saturating_duration_since(now);
             let (guard, timeout_res) = match cvar.wait_timeout(cancelled, remaining) {
@@ -85,14 +90,14 @@ impl CancelSignal {
             };
             cancelled = guard;
             if *cancelled {
-                return WaitOutcome::Cancelled;
+                return Ok(WaitOutcome::Cancelled);
             }
             if timeout_res.timed_out() && Instant::now() >= deadline {
-                return WaitOutcome::Completed;
+                return Ok(WaitOutcome::Completed);
             }
         }
 
-        WaitOutcome::Cancelled
+        Ok(WaitOutcome::Cancelled)
     }
 }
 
@@ -112,14 +117,14 @@ pub fn run_session<B: InputBackend, C: Clock>(
     clock: &C,
 ) -> Result<RunSummary, RuclickError> {
     let run_result = (|| {
-        if clock.wait_timeout(settle_delay) == WaitOutcome::Cancelled {
+        if clock.wait_timeout(settle_delay)? == WaitOutcome::Cancelled {
             return Ok(RunSummary {
                 clicks_completed: 0,
                 cancelled: true,
             });
         }
 
-        if clock.wait_timeout(config.delay) == WaitOutcome::Cancelled {
+        if clock.wait_timeout(config.delay)? == WaitOutcome::Cancelled {
             return Ok(RunSummary {
                 clicks_completed: 0,
                 cancelled: true,
@@ -150,7 +155,7 @@ mod tests {
     fn wait_timeout_completes_when_not_cancelled() {
         let signal = CancelSignal::new();
         assert_eq!(
-            signal.wait_timeout(Duration::from_millis(5)),
+            signal.wait_timeout(Duration::from_millis(5)).unwrap(),
             WaitOutcome::Completed
         );
         assert!(!signal.is_cancelled());
@@ -167,7 +172,7 @@ mod tests {
         });
 
         let start = Instant::now();
-        let outcome = signal.wait_timeout(Duration::from_secs(5));
+        let outcome = signal.wait_timeout(Duration::from_secs(5)).unwrap();
         let elapsed = start.elapsed();
 
         handle.join().unwrap();
@@ -182,8 +187,21 @@ mod tests {
     #[test]
     fn zero_duration_respects_existing_cancellation() {
         let signal = CancelSignal::new();
-        assert_eq!(signal.wait_timeout(Duration::ZERO), WaitOutcome::Completed);
+        assert_eq!(
+            signal.wait_timeout(Duration::ZERO).unwrap(),
+            WaitOutcome::Completed
+        );
         signal.cancel();
-        assert_eq!(signal.wait_timeout(Duration::ZERO), WaitOutcome::Cancelled);
+        assert_eq!(
+            signal.wait_timeout(Duration::ZERO).unwrap(),
+            WaitOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn wait_timeout_rejects_instant_overflow_without_panicking() {
+        let signal = CancelSignal::new();
+        let err = signal.wait_timeout(Duration::MAX).unwrap_err();
+        assert!(matches!(err, RuclickError::InvalidDuration(_)));
     }
 }
