@@ -1,9 +1,11 @@
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use crate::config::{ClickConfig, HOLD_DURATION};
 use crate::controller::{CancelSignal, WaitOutcome};
 use crate::error::RuclickError;
 use crate::input::InputBackend;
+use crate::runtime::{RuntimeCommand, RuntimeController, RuntimeState};
 
 /// Minimal monotonic clock and cancellable wait abstraction for deterministic testing.
 pub trait Clock {
@@ -138,5 +140,253 @@ pub fn run_schedule<B: InputBackend, C: Clock>(
         }
 
         deadline = next_deadline(deadline, config.interval, clock.now())?;
+    }
+}
+
+/// Result of polling a command source with or without a timeout.
+#[derive(Debug)]
+pub enum CommandPoll {
+    Command(RuntimeCommand),
+    Timeout,
+    Disconnected,
+}
+
+/// Minimal monotonic clock and command-channel abstraction for the dynamic scheduler.
+pub trait CommandClock {
+    fn now(&self) -> Instant;
+    fn recv(&self) -> CommandPoll;
+    fn recv_timeout(&self, timeout: Duration) -> CommandPoll;
+}
+
+/// Production `CommandClock` backed by `std::sync::mpsc::Receiver` and `Instant::now()`.
+pub struct MpscClock {
+    rx: Receiver<RuntimeCommand>,
+}
+
+impl MpscClock {
+    pub fn new(rx: Receiver<RuntimeCommand>) -> Self {
+        Self { rx }
+    }
+}
+
+impl CommandClock for MpscClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn recv(&self) -> CommandPoll {
+        match self.rx.recv() {
+            Ok(cmd) => CommandPoll::Command(cmd),
+            Err(_) => CommandPoll::Disconnected,
+        }
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> CommandPoll {
+        match self.rx.recv_timeout(timeout) {
+            Ok(cmd) => CommandPoll::Command(cmd),
+            Err(RecvTimeoutError::Timeout) => CommandPoll::Timeout,
+            Err(RecvTimeoutError::Disconnected) => CommandPoll::Disconnected,
+        }
+    }
+}
+
+enum HoldResult {
+    Completed,
+    Stopped,
+    Shutdown,
+}
+
+/// Waits for `duration` while processing incoming control commands.
+///
+/// If `allow_state_change` is `false` (e.g., during the 5ms hold), `Stop` is recorded
+/// without interrupting the hold early so `release()` completes normally; speed/status
+/// commands are still answered immediately.
+fn wait_for_duration_with_commands<C: CommandClock>(
+    clock: &C,
+    runtime: &mut RuntimeController,
+    duration: Duration,
+    allow_state_change: bool,
+) -> Result<(HoldResult, bool), RuclickError> {
+    if duration.is_zero() {
+        return Ok((HoldResult::Completed, false));
+    }
+
+    let deadline = clock.now().checked_add(duration).ok_or_else(|| {
+        RuclickError::InvalidDuration("wait duration overflows monotonic clock".to_string())
+    })?;
+    let mut interval_changed = false;
+
+    loop {
+        let now = clock.now();
+        if now >= deadline {
+            return Ok((HoldResult::Completed, interval_changed));
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        match clock.recv_timeout(remaining) {
+            CommandPoll::Timeout => return Ok((HoldResult::Completed, interval_changed)),
+            CommandPoll::Disconnected => {
+                runtime.request_shutdown();
+                return Ok((HoldResult::Shutdown, interval_changed));
+            }
+            CommandPoll::Command(RuntimeCommand::Shutdown) => {
+                runtime.request_shutdown();
+                return Ok((HoldResult::Shutdown, interval_changed));
+            }
+            CommandPoll::Command(RuntimeCommand::Control { command, reply }) => {
+                let prev_interval = runtime.interval();
+                let resp = runtime.apply_command(command);
+                let _ = reply.send(resp);
+
+                if runtime.interval() != prev_interval {
+                    interval_changed = true;
+                    if allow_state_change {
+                        return Ok((HoldResult::Completed, true));
+                    }
+                }
+
+                if runtime.state() == RuntimeState::Standby && allow_state_change {
+                    return Ok((HoldResult::Stopped, interval_changed));
+                }
+            }
+        }
+    }
+}
+
+/// Runs the standby/hotkey-controlled runtime loop using a single scheduler and backend.
+pub fn run_standby_session<B: InputBackend, C: CommandClock>(
+    config: &ClickConfig,
+    backend: &mut B,
+    clock: &C,
+) -> Result<(), RuclickError> {
+    let mut runtime = RuntimeController::new(config);
+    let target_count = config.count.map(|n| n.get());
+
+    let loop_result: Result<(), RuclickError> = (|| {
+        'outer: loop {
+            match runtime.state() {
+                RuntimeState::ShuttingDown => break Ok(()),
+                RuntimeState::Standby => match clock.recv() {
+                    CommandPoll::Disconnected | CommandPoll::Command(RuntimeCommand::Shutdown) => {
+                        runtime.request_shutdown();
+                        break Ok(());
+                    }
+                    CommandPoll::Timeout => continue,
+                    CommandPoll::Command(RuntimeCommand::Control { command, reply }) => {
+                        let resp = runtime.apply_command(command);
+                        let _ = reply.send(resp);
+
+                        if runtime.state() == RuntimeState::Running {
+                            let (delay_res, _) = wait_for_duration_with_commands(
+                                clock,
+                                &mut runtime,
+                                config.delay,
+                                true,
+                            )?;
+                            match delay_res {
+                                HoldResult::Shutdown => break Ok(()),
+                                HoldResult::Stopped => continue 'outer,
+                                HoldResult::Completed => {}
+                            }
+                        }
+                    }
+                },
+                RuntimeState::Running => {
+                    let mut clicks_in_run: u64 = 0;
+                    let mut deadline = clock.now();
+
+                    loop {
+                        if let Some(limit) = target_count
+                            && clicks_in_run >= limit
+                        {
+                            runtime.finish_run_to_standby();
+                            continue 'outer;
+                        }
+
+                        let now = clock.now();
+                        if deadline > now {
+                            let (wait_res, speed_changed) = wait_for_duration_with_commands(
+                                clock,
+                                &mut runtime,
+                                deadline.saturating_duration_since(now),
+                                true,
+                            )?;
+                            match wait_res {
+                                HoldResult::Shutdown => break 'outer Ok(()),
+                                HoldResult::Stopped => continue 'outer,
+                                HoldResult::Completed => {
+                                    if speed_changed {
+                                        deadline = clock
+                                            .now()
+                                            .checked_add(runtime.interval())
+                                            .ok_or_else(|| {
+                                                RuclickError::InvalidDuration(
+                                                    "scheduler deadline overflows monotonic clock"
+                                                        .to_string(),
+                                                )
+                                            })?;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+
+                        if runtime.state() != RuntimeState::Running {
+                            continue 'outer;
+                        }
+
+                        backend.press(config.button)?;
+
+                        let (hold_res, speed_changed_during_hold) =
+                            wait_for_duration_with_commands(
+                                clock,
+                                &mut runtime,
+                                HOLD_DURATION,
+                                false,
+                            )?;
+                        backend.release(config.button)?;
+                        clicks_in_run += 1;
+
+                        match hold_res {
+                            HoldResult::Shutdown => break 'outer Ok(()),
+                            HoldResult::Stopped => continue 'outer,
+                            HoldResult::Completed => {
+                                if runtime.state() == RuntimeState::Standby {
+                                    continue 'outer;
+                                }
+                            }
+                        }
+
+                        if let Some(limit) = target_count
+                            && clicks_in_run >= limit
+                        {
+                            runtime.finish_run_to_standby();
+                            continue 'outer;
+                        }
+
+                        deadline = if speed_changed_during_hold {
+                            clock.now().checked_add(runtime.interval()).ok_or_else(|| {
+                                RuclickError::InvalidDuration(
+                                    "scheduler deadline overflows monotonic clock".to_string(),
+                                )
+                            })?
+                        } else {
+                            next_deadline(deadline, runtime.interval(), clock.now())?
+                        };
+                    }
+                }
+            }
+        }
+    })();
+
+    let shutdown_result = backend.shutdown();
+    match (loop_result, shutdown_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(orig), Ok(())) => Err(orig),
+        (Ok(()), Err(rec)) => Err(rec),
+        (Err(orig), Err(rec)) => Err(RuclickError::RecoveryFailed {
+            original: orig.to_string(),
+            recovery: rec.to_string(),
+        }),
     }
 }

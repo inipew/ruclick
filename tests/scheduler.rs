@@ -253,3 +253,265 @@ fn deadline_progression_does_not_accumulate_work_drift() {
         vec![Duration::from_millis(93), Duration::from_millis(93)]
     );
 }
+
+mod standby_tests {
+    use std::collections::VecDeque;
+    use std::sync::mpsc;
+
+    use ruclick::runtime::{ControlCommand, ControlResponse, RuntimeCommand, RuntimeState};
+    use ruclick::scheduler::{CommandClock, CommandPoll, run_standby_session};
+
+    use super::*;
+
+    enum ScriptItem {
+        Cmd(ControlCommand),
+        Shutdown,
+        Timeout,
+    }
+
+    struct FakeCommandClock {
+        origin: Instant,
+        elapsed: Cell<Duration>,
+        script: RefCell<VecDeque<ScriptItem>>,
+        waits: RefCell<Vec<Duration>>,
+    }
+
+    impl FakeCommandClock {
+        fn new(items: Vec<ScriptItem>) -> Self {
+            Self {
+                origin: Instant::now(),
+                elapsed: Cell::new(Duration::ZERO),
+                script: RefCell::new(items.into()),
+                waits: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    struct TrackingCommandClock {
+        inner: FakeCommandClock,
+        pending_rx: RefCell<Vec<mpsc::Receiver<ControlResponse>>>,
+    }
+
+    impl TrackingCommandClock {
+        fn new(items: Vec<ScriptItem>) -> Self {
+            Self {
+                inner: FakeCommandClock::new(items),
+                pending_rx: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn drain_replies(&self) -> Vec<ControlResponse> {
+            self.pending_rx
+                .borrow()
+                .iter()
+                .filter_map(|rx| rx.try_recv().ok())
+                .collect()
+        }
+    }
+
+    impl CommandClock for TrackingCommandClock {
+        fn now(&self) -> Instant {
+            self.inner.origin + self.inner.elapsed.get()
+        }
+
+        fn recv(&self) -> CommandPoll {
+            match self.inner.script.borrow_mut().pop_front() {
+                None | Some(ScriptItem::Shutdown) => CommandPoll::Command(RuntimeCommand::Shutdown),
+                Some(ScriptItem::Timeout) => CommandPoll::Timeout,
+                Some(ScriptItem::Cmd(command)) => {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    self.pending_rx.borrow_mut().push(rx);
+                    CommandPoll::Command(RuntimeCommand::Control { command, reply: tx })
+                }
+            }
+        }
+
+        fn recv_timeout(&self, timeout: Duration) -> CommandPoll {
+            self.inner.waits.borrow_mut().push(timeout);
+            match self.inner.script.borrow_mut().pop_front() {
+                None | Some(ScriptItem::Shutdown) => CommandPoll::Command(RuntimeCommand::Shutdown),
+                Some(ScriptItem::Timeout) => {
+                    self.inner.elapsed.set(self.inner.elapsed.get() + timeout);
+                    CommandPoll::Timeout
+                }
+                Some(ScriptItem::Cmd(command)) => {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    self.pending_rx.borrow_mut().push(rx);
+                    CommandPoll::Command(RuntimeCommand::Control { command, reply: tx })
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn standby_emits_no_clicks_before_start() {
+        let mut backend = MockBackend::new();
+        let clock = TrackingCommandClock::new(vec![
+            ScriptItem::Cmd(ControlCommand::Status),
+            ScriptItem::Cmd(ControlCommand::SpeedUp),
+            ScriptItem::Shutdown,
+        ]);
+        let cfg = config(MouseButton::Left, 100, None);
+
+        run_standby_session(&cfg, &mut backend, &clock).unwrap();
+        assert_eq!(backend.events, vec![Event::Shutdown]);
+        let replies = clock.drain_replies();
+        assert_eq!(replies.len(), 2);
+        assert!(matches!(
+            replies[1],
+            ControlResponse::Ok(s) if s.state == RuntimeState::Standby && s.interval == Duration::from_millis(80)
+        ));
+    }
+
+    #[test]
+    fn start_stop_start_cycles_without_terminating_process() {
+        let mut backend = MockBackend::new();
+        let clock = TrackingCommandClock::new(vec![
+            ScriptItem::Cmd(ControlCommand::Start),
+            // Click 1: hold timeout
+            ScriptItem::Timeout,
+            // Inter-click wait -> Stop arrives
+            ScriptItem::Cmd(ControlCommand::Stop),
+            // Back in Standby -> Start again
+            ScriptItem::Cmd(ControlCommand::Start),
+            // Click 2: hold timeout
+            ScriptItem::Timeout,
+            // Inter-click wait -> Shutdown
+            ScriptItem::Shutdown,
+        ]);
+        let cfg = config(MouseButton::Left, 100, None);
+
+        run_standby_session(&cfg, &mut backend, &clock).unwrap();
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::Press(MouseButton::Left),
+                Event::Release(MouseButton::Left),
+                Event::Press(MouseButton::Left),
+                Event::Release(MouseButton::Left),
+                Event::Shutdown,
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_during_hold_still_releases_before_returning_to_standby() {
+        let mut backend = MockBackend::new();
+        let clock = TrackingCommandClock::new(vec![
+            ScriptItem::Cmd(ControlCommand::Start),
+            // Stop arrives during the 5ms hold!
+            ScriptItem::Cmd(ControlCommand::Stop),
+            ScriptItem::Shutdown,
+        ]);
+        let cfg = config(MouseButton::Right, 100, None);
+
+        run_standby_session(&cfg, &mut backend, &clock).unwrap();
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::Press(MouseButton::Right),
+                Event::Release(MouseButton::Right),
+                Event::Shutdown,
+            ]
+        );
+    }
+
+    #[test]
+    fn speed_up_during_wait_updates_next_deadline_without_burst() {
+        let mut backend = MockBackend::new();
+        let clock = TrackingCommandClock::new(vec![
+            ScriptItem::Cmd(ControlCommand::Start),
+            // Click 1 hold
+            ScriptItem::Timeout,
+            // SpeedUp arrives during inter-click wait (100ms -> 80ms)
+            ScriptItem::Cmd(ControlCommand::SpeedUp),
+            // New 80ms wait completes
+            ScriptItem::Timeout,
+            // Click 2 hold
+            ScriptItem::Timeout,
+            // Shutdown during next wait
+            ScriptItem::Shutdown,
+        ]);
+        let cfg = config(MouseButton::Left, 100, None);
+
+        run_standby_session(&cfg, &mut backend, &clock).unwrap();
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::Press(MouseButton::Left),
+                Event::Release(MouseButton::Left),
+                Event::Press(MouseButton::Left),
+                Event::Release(MouseButton::Left),
+                Event::Shutdown,
+            ]
+        );
+        // Waits recorded: 5ms (hold1), 95ms (interrupted by SpeedUp), 80ms (new deadline), 5ms (hold2), 75ms (interrupted by Shutdown)
+        assert_eq!(
+            &*clock.inner.waits.borrow(),
+            &[
+                HOLD_DURATION,
+                Duration::from_millis(95),
+                Duration::from_millis(80),
+                HOLD_DURATION,
+                Duration::from_millis(75),
+            ]
+        );
+    }
+
+    #[test]
+    fn speed_change_during_hold_preserves_hold_and_applies_to_next_wait() {
+        let mut backend = MockBackend::new();
+        let clock = TrackingCommandClock::new(vec![
+            ScriptItem::Cmd(ControlCommand::Start),
+            // SpeedUp arrives during 5ms hold, then remaining hold completes
+            ScriptItem::Cmd(ControlCommand::SpeedUp),
+            ScriptItem::Timeout,
+            // Next wait is 80ms (not 100ms), then Shutdown
+            ScriptItem::Shutdown,
+        ]);
+        let cfg = config(MouseButton::Left, 100, None);
+
+        run_standby_session(&cfg, &mut backend, &clock).unwrap();
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::Press(MouseButton::Left),
+                Event::Release(MouseButton::Left),
+                Event::Shutdown,
+            ]
+        );
+        let waits = clock.inner.waits.borrow();
+        assert_eq!(waits[0], HOLD_DURATION);
+        assert_eq!(*waits.last().unwrap(), Duration::from_millis(80));
+    }
+
+    #[test]
+    fn finite_count_returns_to_standby_and_can_restart() {
+        let mut backend = MockBackend::new();
+        let clock = TrackingCommandClock::new(vec![
+            ScriptItem::Cmd(ControlCommand::Start),
+            // Run 1: 2 clicks
+            ScriptItem::Timeout, // hold 1
+            ScriptItem::Timeout, // wait 1->2
+            ScriptItem::Timeout, // hold 2 -> returns to Standby
+            // Run 2: Start again -> 2 more clicks
+            ScriptItem::Cmd(ControlCommand::Start),
+            ScriptItem::Timeout, // hold 1
+            ScriptItem::Timeout, // wait 1->2
+            ScriptItem::Timeout, // hold 2 -> returns to Standby
+            ScriptItem::Shutdown,
+        ]);
+        let cfg = config(MouseButton::Left, 100, Some(2));
+
+        run_standby_session(&cfg, &mut backend, &clock).unwrap();
+        assert_eq!(
+            backend
+                .events
+                .iter()
+                .filter(|e| matches!(e, Event::Press(_)))
+                .count(),
+            4
+        );
+        assert_eq!(*backend.events.last().unwrap(), Event::Shutdown);
+    }
+}
