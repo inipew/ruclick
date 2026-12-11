@@ -1,11 +1,13 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::config::ClickConfig;
 use crate::error::RuclickError;
+use crate::input::InputBackend;
+use crate::scheduler::{self, Clock, RunSummary};
 
 /// Outcome of a cancellable wait operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum WaitOutcome {
     Completed,
     Cancelled,
@@ -45,7 +47,6 @@ impl CancelSignal {
     }
 
     /// Returns `true` if cancellation has already been requested.
-    #[allow(dead_code)]
     pub fn is_cancelled(&self) -> bool {
         let (lock, _) = &*self.inner;
         let cancelled = match lock.lock() {
@@ -56,7 +57,6 @@ impl CancelSignal {
     }
 
     /// Waits for `duration` or until `cancel()` is called.
-    #[allow(dead_code)]
     pub fn wait_timeout(&self, duration: Duration) -> WaitOutcome {
         if duration.is_zero() {
             return if self.is_cancelled() {
@@ -102,6 +102,43 @@ pub fn install_ctrlc_handler(signal: CancelSignal) -> Result<(), RuclickError> {
         signal.cancel();
     })
     .map_err(|e| RuclickError::SignalHandlerFailed(e.to_string()))
+}
+
+/// Runs the full autoclick session lifecycle: settling wait, user delay, scheduler, and shutdown.
+pub fn run_session<B: InputBackend, C: Clock>(
+    config: &ClickConfig,
+    settle_delay: Duration,
+    backend: &mut B,
+    clock: &C,
+) -> Result<RunSummary, RuclickError> {
+    let run_result = (|| {
+        if clock.wait_timeout(settle_delay) == WaitOutcome::Cancelled {
+            return Ok(RunSummary {
+                clicks_completed: 0,
+                cancelled: true,
+            });
+        }
+
+        if clock.wait_timeout(config.delay) == WaitOutcome::Cancelled {
+            return Ok(RunSummary {
+                clicks_completed: 0,
+                cancelled: true,
+            });
+        }
+
+        scheduler::run_schedule(config, backend, clock)
+    })();
+
+    let shutdown_result = backend.shutdown();
+    match (run_result, shutdown_result) {
+        (Ok(summary), Ok(())) => Ok(summary),
+        (Err(orig), Ok(())) => Err(orig),
+        (Ok(_), Err(rec)) => Err(rec),
+        (Err(orig), Err(rec)) => Err(RuclickError::RecoveryFailed {
+            original: orig.to_string(),
+            recovery: rec.to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]

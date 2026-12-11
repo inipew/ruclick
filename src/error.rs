@@ -3,7 +3,6 @@ use thiserror::Error;
 
 /// Domain errors for `ruclick`.
 #[derive(Debug, Error)]
-#[allow(dead_code)]
 pub enum RuclickError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),

@@ -5,9 +5,9 @@ use clap::Parser;
 
 use ruclick::cli::{Cli, Command};
 use ruclick::config::ClickConfig;
-use ruclick::controller::{CancelSignal, WaitOutcome, install_ctrlc_handler};
+use ruclick::controller::{CancelSignal, install_ctrlc_handler, run_session};
 use ruclick::error::RuclickError;
-use ruclick::input::InputBackend;
+use ruclick::scheduler::SystemClock;
 use ruclick::uinput::UinputMouse;
 
 /// Provisional cancellable settling delay after virtual device creation.
@@ -23,26 +23,9 @@ fn run() -> Result<(), RuclickError> {
     install_ctrlc_handler(cancel.clone())?;
 
     let mut device = UinputMouse::create()?;
-    let settle_outcome = cancel.wait_timeout(DEVICE_SETTLE_DELAY);
-
-    let run_result = if settle_outcome == WaitOutcome::Completed {
-        // Phase 3 will run the scheduler loop here using `config` and `cancel`.
-        let _ = config;
-        Ok(())
-    } else {
-        Ok(())
-    };
-
-    let shutdown_result = device.shutdown();
-    match (run_result, shutdown_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(orig), Ok(())) => Err(orig),
-        (Ok(()), Err(rec)) => Err(rec),
-        (Err(orig), Err(rec)) => Err(RuclickError::RecoveryFailed {
-            original: orig.to_string(),
-            recovery: rec.to_string(),
-        }),
-    }
+    let clock = SystemClock::new(&cancel);
+    run_session(&config, DEVICE_SETTLE_DELAY, &mut device, &clock)?;
+    Ok(())
 }
 
 fn main() -> ExitCode {

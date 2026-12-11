@@ -8,7 +8,6 @@ use crate::error::RuclickError;
 pub const MIN_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Fixed internal press-to-release hold duration in the MVP.
-#[allow(dead_code)]
 pub const HOLD_DURATION: Duration = Duration::from_millis(5);
 
 /// Supported mouse buttons for autoclicking.
