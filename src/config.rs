@@ -136,6 +136,7 @@ mod tests {
             interval: interval.to_string(),
             count,
             delay: delay.to_string(),
+            standby: false,
         }
     }
 

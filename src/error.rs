@@ -37,6 +37,15 @@ pub enum RuclickError {
 
     #[error("failed to install Ctrl+C signal handler: {0}")]
     SignalHandlerFailed(String),
+
+    #[error("invalid XDG_RUNTIME_DIR: {0}")]
+    InvalidRuntimeDir(String),
+
+    #[error("control socket error: {0}")]
+    IpcServerFailed(String),
+
+    #[error("control client error: {0}")]
+    IpcClientFailed(String),
 }
 
 impl RuclickError {
@@ -53,7 +62,10 @@ impl RuclickError {
             | Self::PressFailed(_)
             | Self::ReleaseFailed(_)
             | Self::RecoveryFailed { .. }
-            | Self::SignalHandlerFailed(_) => ExitCode::from(1),
+            | Self::SignalHandlerFailed(_)
+            | Self::InvalidRuntimeDir(_)
+            | Self::IpcServerFailed(_)
+            | Self::IpcClientFailed(_) => ExitCode::from(1),
         }
     }
 }
