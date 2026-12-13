@@ -202,3 +202,131 @@ fn subprocess_stops_gracefully_on_sigint() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires /dev/uinput access on Linux"]
+fn standby_control_end_to_end_with_sigint() {
+    let _guard = UINPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let runtime_dir =
+        std::env::temp_dir().join(format!("ruclick-e2e-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ruclick"))
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .args([
+            "start",
+            "--standby",
+            "--button",
+            "left",
+            "--interval",
+            "100ms",
+        ])
+        .spawn()
+        .expect("spawn ruclick --standby");
+
+    let sock_path = runtime_dir.join("ruclick").join("control.sock");
+    let sock_deadline = Instant::now() + Duration::from_secs(2);
+    while !sock_path.exists() {
+        if Instant::now() >= sock_deadline {
+            let _ = child.kill();
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            panic!("control socket was not created within 2s");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let hypr_out = Command::new("hyprctl")
+            .arg("devices")
+            .output()
+            .expect("run hyprctl devices");
+        let hypr = String::from_utf8_lossy(&hypr_out.stdout);
+        assert!(
+            hypr.contains("ruclick-virtual-mouse"),
+            "expected ruclick-virtual-mouse in Hyprland devices"
+        );
+    }
+
+    let run_ctrl = |args: &[&str]| -> String {
+        let mut cmd_args = vec!["control"];
+        cmd_args.extend_from_slice(args);
+        let out = Command::new(env!("CARGO_BIN_EXE_ruclick"))
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .args(&cmd_args)
+            .output()
+            .expect("run ruclick control");
+        assert!(
+            out.status.success(),
+            "ruclick control {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let status_out = run_ctrl(&["status"]);
+    assert!(status_out.contains("state: standby"));
+    assert!(status_out.contains("interval: 100ms"));
+
+    assert!(run_ctrl(&["start"]).contains("OK state=running"));
+    assert!(run_ctrl(&["speed-up"]).contains("interval_ms=80"));
+    assert!(run_ctrl(&["speed-up"]).contains("interval_ms=64"));
+    assert!(run_ctrl(&["speed-down"]).contains("interval_ms=80"));
+    assert!(run_ctrl(&["stop"]).contains("OK state=standby"));
+    assert!(run_ctrl(&["start"]).contains("OK state=running"));
+
+    let kill_status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .expect("send SIGINT");
+    assert!(kill_status.success());
+
+    let exit_deadline = Instant::now() + Duration::from_secs(2);
+    let exit_status = loop {
+        if let Some(st) = child.try_wait().expect("poll child") {
+            break st;
+        }
+        if Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            panic!("ruclick --standby did not exit within 2s after SIGINT");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(exit_status.success());
+    assert!(
+        !sock_path.exists(),
+        "control socket should be removed on exit"
+    );
+
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let remove_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let hypr_out = Command::new("hyprctl")
+                .arg("devices")
+                .output()
+                .expect("run hyprctl devices");
+            let hypr = String::from_utf8_lossy(&hypr_out.stdout);
+            if !hypr.contains("ruclick-virtual-mouse") {
+                break;
+            }
+            if Instant::now() >= remove_deadline {
+                let _ = std::fs::remove_dir_all(&runtime_dir);
+                panic!("virtual device still listed by Hyprland 2s after SIGINT shutdown");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+}

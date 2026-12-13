@@ -96,7 +96,33 @@ ruclick start --button middle --interval 200ms --count 100
 
 # Wait 2 seconds before the first click
 ruclick start --button left --interval 100ms --delay 2s
+
+# Start in standby mode (controlled via `ruclick control` / Hyprland keybinds)
+ruclick start --standby --button left --interval 100ms
 ```
+
+### Standby & Hotkey Control (`ruclick control`)
+
+Start `ruclick` in standby mode (`ruclick start --standby`), then control it via `$XDG_RUNTIME_DIR/ruclick/control.sock` without restarting the process:
+
+```bash
+ruclick control start       # Start clicking
+ruclick control stop        # Stop clicking and return to standby
+ruclick control speed-up    # Decrease interval by 20% (min 10ms)
+ruclick control speed-down  # Increase interval by 25% (inverse of 20% speed-up)
+ruclick control status      # Show current state, button, interval, and speed
+```
+
+Example `~/.config/hypr/hyprland.conf` keybinds:
+
+```ini
+bind = SUPER, F6, exec, ruclick control start
+bind = SUPER, F7, exec, ruclick control stop
+bind = SUPER, F8, exec, ruclick control speed-up
+bind = SUPER, F9, exec, ruclick control speed-down
+```
+
+Press `Ctrl+C` in the `ruclick start --standby` terminal to release any active button, destroy the virtual device, remove the control socket, and exit.
 
 ### Options (`ruclick start`)
 
@@ -104,8 +130,9 @@ ruclick start --button left --interval 100ms --delay 2s
 |---|---|---|
 | `--button` | `left` | Mouse button: `left`, `right`, or `middle` |
 | `--interval` | `100ms` | Target time between click starts (`>= 10ms`; units: `us`, `ms`, `s`) |
-| `--count` | Unlimited | Finite click count (`>= 1`; omit for unlimited until `Ctrl+C`) |
+| `--count` | Unlimited | Finite click count (`>= 1`; omit for unlimited until stopped) |
 | `--delay` | `0ms` | User wait before the first click, after virtual device settling |
+| `--standby` | `false` | Wait in standby for `ruclick control` commands over Unix socket |
 
 ### Exit Codes
 
@@ -116,7 +143,7 @@ ruclick start --button left --interval 100ms --delay 2s
 ## Limitations & Verification Scope
 
 - **Scheduling & jitter:** Standard Linux desktop scheduling and Wayland compositors are not real-time; actual intervals and the internal `5ms` hold duration may experience jitter under load.
-- **Compositor support:** Automated `uinput` classification (`ID_INPUT_MOUSE=1`), `hyprctl devices` registration/removal, and kernel event readback (`BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE` with `0` `EV_REL` events) have been tested on Arch Linux with Hyprland (`0.57.2`). End-to-end GUI application behavior (moving the physical pointer during clicks, workspace switching, and 1,000-click runs inside target apps) remains a manual acceptance check. Universal compatibility across other Wayland compositors or X11 is not claimed without testing.
+- **Compositor support:** Automated `uinput` classification (`ID_INPUT_MOUSE=1`), `hyprctl devices` registration/removal, kernel event readback (`BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE` with `0` `EV_REL` events), and end-to-end `--standby` + `ruclick control` + `SIGINT` socket/device cleanup have been tested on Arch Linux with Hyprland (`0.57.2`). End-to-end GUI application behavior (moving the physical pointer during clicks, workspace switching, and 1,000-click runs inside target apps, as well as triggering keybinds via Hyprland shortcuts) remains a manual acceptance check. Universal compatibility across other Wayland compositors or X11 is not claimed without testing.
 - **Startup settling:** Includes a `200ms` cancellable settling delay after creating `/dev/uinput` so `udev` and the compositor can bind the virtual pointer before the first click.
 
 ## Troubleshooting
