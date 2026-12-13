@@ -64,6 +64,7 @@ pub struct RuntimeStatus {
     pub button: MouseButton,
     pub interval: Duration,
     pub count: Option<NonZeroU64>,
+    pub clicks: u64,
 }
 
 impl RuntimeStatus {
@@ -74,12 +75,13 @@ impl RuntimeStatus {
             None => "unlimited".to_string(),
         };
         format!(
-            "OK state={} button={} interval_ms={} interval_us={} count={}",
+            "OK state={} button={} interval_ms={} interval_us={} count={} clicks={}",
             self.state.as_str(),
             button_str(self.button),
             self.interval.as_millis(),
             self.interval.as_micros(),
-            count
+            count,
+            self.clicks
         )
     }
 
@@ -95,12 +97,13 @@ impl RuntimeStatus {
             None => "unlimited".to_string(),
         };
         format!(
-            "state: {}\nbutton: {}\ninterval: {}\nspeed: {:.2} clicks/s (theoretical)\ncount: {}",
+            "state: {}\nbutton: {}\ninterval: {}\nspeed: {:.2} clicks/s (theoretical)\ncount: {}\nclicks: {}",
             self.state.as_str(),
             button_str(self.button),
             format_duration(self.interval),
             cps,
-            count
+            count,
+            self.clicks
         )
     }
 }
@@ -181,6 +184,7 @@ pub struct RuntimeController {
     button: MouseButton,
     interval: Duration,
     count: Option<NonZeroU64>,
+    clicks: u64,
 }
 
 impl RuntimeController {
@@ -191,6 +195,7 @@ impl RuntimeController {
             button: config.button,
             interval: config.interval,
             count: config.count,
+            clicks: 0,
         }
     }
 
@@ -202,12 +207,17 @@ impl RuntimeController {
         self.interval
     }
 
+    pub fn record_click(&mut self) {
+        self.clicks = self.clicks.saturating_add(1);
+    }
+
     pub fn status(&self) -> RuntimeStatus {
         RuntimeStatus {
             state: self.state,
             button: self.button,
             interval: self.interval,
             count: self.count,
+            clicks: self.clicks,
         }
     }
 
@@ -234,6 +244,7 @@ impl RuntimeController {
         match command {
             ControlCommand::Start => {
                 if self.state == RuntimeState::Standby {
+                    self.clicks = 0;
                     self.state = RuntimeState::Running;
                 }
                 ControlResponse::Ok(self.status())

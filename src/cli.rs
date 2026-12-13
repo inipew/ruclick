@@ -42,6 +42,14 @@ pub struct StartArgs {
     /// Start in standby mode and listen for `ruclick control` commands over a Unix socket.
     #[arg(long)]
     pub standby: bool,
+
+    /// Disable the Quickshell status overlay in `--standby` mode.
+    #[arg(long)]
+    pub no_overlay: bool,
+
+    /// Overlay background opacity in `--standby` mode (0.1 to 1.0).
+    #[arg(long, default_value_t = 0.85)]
+    pub opacity: f64,
 }
 
 #[derive(Debug, Args)]

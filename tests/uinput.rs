@@ -226,6 +226,7 @@ fn standby_control_end_to_end_with_sigint() {
         .args([
             "start",
             "--standby",
+            "--no-overlay",
             "--button",
             "left",
             "--interval",

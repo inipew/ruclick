@@ -32,6 +32,7 @@ check() {
 package() {
   cd "$srcdir/$pkgname-$pkgver"
   install -Dm0755 -t "$pkgdir/usr/bin/" "target/release/$pkgname"
+  install -Dm644 overlay/ruclick-overlay.qml "$pkgdir/usr/share/ruclick/ruclick-overlay.qml"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

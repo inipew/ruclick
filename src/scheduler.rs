@@ -346,6 +346,7 @@ pub fn run_standby_session<B: InputBackend, C: CommandClock>(
                             )?;
                         backend.release(config.button)?;
                         clicks_in_run += 1;
+                        runtime.record_click();
 
                         match hold_res {
                             HoldResult::Shutdown => break 'outer Ok(()),

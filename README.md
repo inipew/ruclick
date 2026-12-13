@@ -25,6 +25,7 @@ Lightweight native Linux CLI autoclicker written in Rust using Linux `uinput`, d
 ```bash
 cargo build --release
 install -Dm755 target/release/ruclick ~/.local/bin/ruclick
+install -Dm644 overlay/ruclick-overlay.qml ~/.local/share/ruclick/ruclick-overlay.qml
 ```
 
 ### Arch Linux (`PKGBUILD`)

@@ -1,4 +1,5 @@
-use std::process::ExitCode;
+use std::path::PathBuf;
+use std::process::{Child, Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
@@ -71,10 +72,68 @@ fn run_standby(args: &StartArgs) -> Result<(), RuclickError> {
         }
     };
 
+    let _overlay = if !args.no_overlay {
+        OverlayGuard::spawn(args.opacity)
+    } else {
+        OverlayGuard(None)
+    };
+
     let clock = MpscClock::new(cmd_rx);
     let session_result = run_standby_session(&config, &mut device, &clock);
     server.shutdown();
     session_result
+}
+
+struct OverlayGuard(Option<Child>);
+
+impl OverlayGuard {
+    fn spawn(opacity: f64) -> Self {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Self(None);
+        }
+        let Some(qml_path) = find_overlay_qml() else {
+            return Self(None);
+        };
+
+        let mut cmd = ProcessCommand::new("qs");
+        cmd.arg("-p")
+            .arg(&qml_path)
+            .env("RUCLICK_OPACITY", format!("{opacity:.2}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("RUCLICK_BIN", exe);
+        }
+
+        match cmd.spawn() {
+            Ok(child) => Self(Some(child)),
+            Err(_) => Self(None),
+        }
+    }
+}
+
+impl Drop for OverlayGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn find_overlay_qml() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        candidates.push(PathBuf::from(data_home).join("ruclick/ruclick-overlay.qml"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/ruclick/ruclick-overlay.qml"));
+    }
+    candidates.push(PathBuf::from("/usr/share/ruclick/ruclick-overlay.qml"));
+    candidates.push(PathBuf::from("overlay/ruclick-overlay.qml"));
+
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn run_control(action: ControlAction) -> Result<(), RuclickError> {

@@ -305,6 +305,7 @@ fn parse_wire_response(line: &str) -> Result<ControlResponse, RuclickError> {
         let mut button = None;
         let mut interval_us = None;
         let mut count = None;
+        let mut clicks = 0u64;
 
         for token in rest.split_whitespace() {
             if let Some((k, v)) = token.split_once('=') {
@@ -335,6 +336,9 @@ fn parse_wire_response(line: &str) -> Result<ControlResponse, RuclickError> {
                             v.parse::<u64>().ok().and_then(NonZeroU64::new).map(Some)
                         };
                     }
+                    "clicks" => {
+                        clicks = v.parse::<u64>().unwrap_or(0);
+                    }
                     _ => {}
                 }
             }
@@ -348,6 +352,7 @@ fn parse_wire_response(line: &str) -> Result<ControlResponse, RuclickError> {
                 button,
                 interval,
                 count,
+                clicks,
             }));
         }
         return Err(RuclickError::IpcClientFailed(format!(

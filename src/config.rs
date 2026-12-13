@@ -63,6 +63,13 @@ impl ClickConfig {
         let delay = parse_duration(&args.delay)?;
         ensure_instant_representable("delay", delay)?;
 
+        if !args.opacity.is_finite() || !(0.1..=1.0).contains(&args.opacity) {
+            return Err(RuclickError::InvalidConfig(format!(
+                "--opacity '{}' must be between 0.1 and 1.0",
+                args.opacity
+            )));
+        }
+
         Ok(Self {
             button: args.button.into(),
             interval,
@@ -137,6 +144,8 @@ mod tests {
             count,
             delay: delay.to_string(),
             standby: false,
+            no_overlay: false,
+            opacity: 0.85,
         }
     }
 
