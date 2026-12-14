@@ -293,8 +293,17 @@ fn format_duration(d: Duration) -> String {
         format!("{}s", d.as_secs())
     } else if nanos % 1_000_000 == 0 {
         format!("{}ms", d.as_millis())
-    } else {
+    } else if nanos % 1_000 == 0 {
         format!("{}us", d.as_micros())
+    } else {
+        let whole_micros = nanos / 1_000;
+        let fractional_nanos = nanos % 1_000;
+        let fractional = format!("{fractional_nanos:03}");
+        format!(
+            "{}.{}us",
+            whole_micros,
+            fractional.trim_end_matches('0')
+        )
     }
 }
 
@@ -309,6 +318,20 @@ mod tests {
             count: None,
             delay: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn format_duration_preserves_sub_microsecond_precision() {
+        assert_eq!(format_duration(Duration::from_nanos(284_217_600)), "284217.6us");
+        assert_eq!(format_duration(Duration::from_nanos(8_000_800)), "8000.8us");
+        assert_eq!(format_duration(Duration::from_nanos(10)), "0.01us");
+        assert_eq!(format_duration(Duration::from_nanos(1)), "0.001us");
+    }
+
+    #[test]
+    fn format_duration_keeps_compact_exact_units() {
+        assert_eq!(format_duration(Duration::from_millis(8)), "8ms");
+        assert_eq!(format_duration(Duration::from_secs(2)), "2s");
     }
 
     #[test]
