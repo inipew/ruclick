@@ -214,11 +214,16 @@ fn prepare_socket_path(socket_path: &Path) -> Result<(), RuclickError> {
     }
 }
 
+const MAX_CLIENTS: usize = 32;
+
 fn run_listener_loop(
     listener: UnixListener,
     cmd_tx: Sender<RuntimeCommand>,
     stop_flag: Arc<AtomicBool>,
 ) {
+    let active_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut clients: Vec<JoinHandle<()>> = Vec::new();
+
     for stream_res in listener.incoming() {
         if stop_flag.load(Ordering::SeqCst) {
             break;
@@ -229,49 +234,154 @@ fn run_listener_loop(
         if stop_flag.load(Ordering::SeqCst) {
             break;
         }
-        handle_client(stream, &cmd_tx);
+
+        let mut index = 0;
+        while index < clients.len() {
+            if clients[index].is_finished() {
+                let handle = clients.swap_remove(index);
+                let _ = handle.join();
+            } else {
+                index += 1;
+            }
+        }
+
+        let mut active = active_clients.load(Ordering::Relaxed);
+        loop {
+            if active >= MAX_CLIENTS {
+                let mut stream = stream;
+                let _ = writeln!(stream, "ERR reason=server_busy");
+                break;
+            }
+            match active_clients.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let client_commands = cmd_tx.clone();
+                    let client_stop = stop_flag.clone();
+                    let client_count = active_clients.clone();
+                    match thread::Builder::new()
+                        .name("ruclick-ipc-client".to_string())
+                        .spawn(move || {
+                            handle_client(stream, &client_commands, &client_stop);
+                            client_count.fetch_sub(1, Ordering::AcqRel);
+                        })
+                    {
+                        Ok(handle) => clients.push(handle),
+                        Err(_) => {
+                            active_clients.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    break;
+                }
+                Err(current) => active = current,
+            }
+        }
+    }
+
+    // Client workers use a bounded read timeout so they observe shutdown promptly.
+    for handle in clients {
+        let _ = handle.join();
     }
 }
 
-fn handle_client(mut stream: UnixStream, cmd_tx: &Sender<RuntimeCommand>) {
+fn handle_client(
+    stream: UnixStream,
+    cmd_tx: &Sender<RuntimeCommand>,
+    stop_flag: &AtomicBool,
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-    let mut limited = BufReader::new(&stream).take((MAX_REQUEST_BYTES + 1) as u64);
-    let mut raw = String::new();
-    match limited.read_line(&mut raw) {
-        Ok(0) => return, // Client disconnected without sending data.
-        Ok(n) if n > MAX_REQUEST_BYTES && !raw.ends_with('\n') => {
-            let _ = writeln!(stream, "ERR reason=request_too_large");
-            return;
-        }
-        Ok(_) => {}
-        Err(_) => return,
-    }
-
-    let Some(command) = ControlCommand::from_wire(&raw) else {
-        let _ = writeln!(stream, "ERR reason=unknown_command");
+    let Ok(mut writer) = stream.try_clone() else {
         return;
     };
+    let mut reader = BufReader::new(stream);
 
-    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    if cmd_tx
-        .send(RuntimeCommand::Control {
-            command,
-            reply: reply_tx,
-        })
-        .is_err()
-    {
-        let _ = writeln!(stream, "ERR reason=runtime_not_available");
-        return;
-    }
+    while !stop_flag.load(Ordering::SeqCst) {
+        let raw = match read_request_line(&mut reader, stop_flag) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(err) => {
+                if err.kind() == io::ErrorKind::InvalidData {
+                    let _ = writeln!(writer, "ERR reason=request_too_large");
+                }
+                break;
+            }
+        };
 
-    match reply_rx.recv_timeout(IO_TIMEOUT) {
-        Ok(resp) => {
-            let _ = writeln!(stream, "{}", resp.to_wire_line());
+        let Some(command) = ControlCommand::from_wire(&raw) else {
+            if writeln!(writer, "ERR reason=unknown_command").is_err() {
+                break;
+            }
+            continue;
+        };
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if cmd_tx
+            .send(RuntimeCommand::Control {
+                command,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            let _ = writeln!(writer, "ERR reason=runtime_not_available");
+            break;
         }
-        Err(_) => {
-            let _ = writeln!(stream, "ERR reason=runtime_not_available");
+
+        let response = match reply_rx.recv_timeout(IO_TIMEOUT) {
+            Ok(resp) => resp.to_wire_line(),
+            Err(_) => "ERR reason=runtime_not_available".to_string(),
+        };
+        if writeln!(writer, "{response}").is_err() || writer.flush().is_err() {
+            break;
+        }
+    }
+}
+
+/// Reads one bounded newline-terminated request. Timeouts are retried so an idle
+/// persistent client does not occupy the listener and still observes server shutdown.
+fn read_request_line(
+    reader: &mut impl Read,
+    stop_flag: &AtomicBool,
+) -> io::Result<Option<String>> {
+    let mut raw = Vec::with_capacity(16);
+    loop {
+        if stop_flag.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) if raw.is_empty() => return Ok(None),
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete request")),
+            Ok(_) if byte[0] == b'\n' => {
+                return String::from_utf8(raw)
+                    .map(Some)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "request is not UTF-8"));
+            }
+            Ok(_) => {
+                if raw.len() >= MAX_REQUEST_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request exceeds maximum size",
+                    ));
+                }
+                raw.push(byte[0]);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
         }
     }
 }
