@@ -240,6 +240,61 @@ fn concurrent_clients_succeed_without_dropping_requests() {
 }
 
 #[test]
+fn persistent_client_reuses_connection_without_blocking_other_clients() {
+    let tmp = TempDirGuard::new("persistent");
+    let sock_path = tmp.socket_path();
+
+    let (tx, rx) = mpsc::channel();
+    let mut server = ControlServer::bind_at(sock_path.clone(), tx.clone()).unwrap();
+
+    let cfg = sample_config();
+    let worker = thread::spawn(move || {
+        let mut backend = NoopBackend;
+        run_standby_session(&cfg, &mut backend, &MpscClock::new(rx)).unwrap();
+    });
+
+    // An idle persistent client must not serialize the accept loop.
+    let idle_client = UnixStream::connect(&sock_path).unwrap();
+    let start = std::time::Instant::now();
+    assert!(matches!(
+        send_control_command_at(&sock_path, ControlCommand::Status).unwrap(),
+        ControlResponse::Ok(s) if s.state == RuntimeState::Standby
+    ));
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "an idle persistent client blocked another request"
+    );
+
+    // Multiple request/response lines must work on the same stream.
+    let mut stream = UnixStream::connect(&sock_path).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    for (command, expected_state) in [
+        (ControlCommand::Status, RuntimeState::Standby),
+        (ControlCommand::Start, RuntimeState::Running),
+        (ControlCommand::Stop, RuntimeState::Standby),
+        (ControlCommand::Status, RuntimeState::Standby),
+    ] {
+        writeln!(stream, "{}", command.as_wire()).unwrap();
+        stream.flush().unwrap();
+
+        let mut response = String::new();
+        reader.read_line(&mut response).unwrap();
+        assert!(
+            response.contains(&format!("state={}", expected_state.as_str())),
+            "unexpected persistent response: {response}"
+        );
+    }
+
+    drop(idle_client);
+    drop(stream);
+    tx.send(RuntimeCommand::Shutdown).unwrap();
+    worker.join().unwrap();
+    server.shutdown();
+}
+
+#[test]
 fn client_fails_clearly_when_server_not_running() {
     let tmp = TempDirGuard::new("noserver");
     let err = send_control_command_at(&tmp.socket_path(), ControlCommand::Status).unwrap_err();
