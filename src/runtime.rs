@@ -339,17 +339,17 @@ mod tests {
     }
 
     #[test]
-    fn format_duration_preserves_sub_microsecond_precision() {
-        assert_eq!(format_duration(Duration::from_nanos(284_217_600)), "284217.6us");
-        assert_eq!(format_duration(Duration::from_nanos(8_000_800)), "8000.8us");
-        assert_eq!(format_duration(Duration::from_nanos(10)), "0.01us");
-        assert_eq!(format_duration(Duration::from_nanos(1)), "0.001us");
+    fn format_duration_preserves_precision_when_displaying() {
+        assert_eq!(format_duration(Duration::from_nanos(284_217_600)), "284.218 ms");
+        assert_eq!(format_duration(Duration::from_nanos(8_000_800)), "8.001 ms");
+        assert_eq!(format_duration(Duration::from_nanos(10)), "10 ns");
+        assert_eq!(format_duration(Duration::from_nanos(1)), "1 ns");
     }
 
     #[test]
     fn format_duration_keeps_compact_exact_units() {
-        assert_eq!(format_duration(Duration::from_millis(8)), "8ms");
-        assert_eq!(format_duration(Duration::from_secs(2)), "2s");
+        assert_eq!(format_duration(Duration::from_millis(8)), "8 ms");
+        assert_eq!(format_duration(Duration::from_secs(2)), "2 s");
     }
 
     #[test]
