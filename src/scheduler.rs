@@ -323,6 +323,7 @@ pub fn run_standby_session<B: InputBackend, C: CommandClock>(
                 RuntimeState::Running => {
                     let mut clicks_in_run: u64 = 0;
                     let mut deadline = clock.now();
+                    let mut last_click_started = deadline;
 
                     loop {
                         if let Some(limit) = target_count
@@ -345,8 +346,7 @@ pub fn run_standby_session<B: InputBackend, C: CommandClock>(
                                 HoldResult::Stopped(_) => continue 'outer,
                                 HoldResult::Completed => {
                                     if speed_changed {
-                                        deadline = clock
-                                            .now()
+                                        deadline = last_click_started
                                             .checked_add(runtime.interval())
                                             .ok_or_else(|| {
                                                 RuclickError::InvalidDuration(
@@ -364,6 +364,7 @@ pub fn run_standby_session<B: InputBackend, C: CommandClock>(
                             continue 'outer;
                         }
 
+                        last_click_started = clock.now();
                         backend.press(config.button)?;
 
                         let (hold_res, speed_changed_during_hold) =
@@ -411,7 +412,7 @@ pub fn run_standby_session<B: InputBackend, C: CommandClock>(
                         }
 
                         deadline = if speed_changed_during_hold {
-                            clock.now().checked_add(runtime.interval()).ok_or_else(|| {
+                            last_click_started.checked_add(runtime.interval()).ok_or_else(|| {
                                 RuclickError::InvalidDuration(
                                     "scheduler deadline overflows monotonic clock".to_string(),
                                 )

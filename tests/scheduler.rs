@@ -265,6 +265,7 @@ mod standby_tests {
 
     enum ScriptItem {
         Cmd(ControlCommand),
+        CmdAfter(Duration, ControlCommand),
         Shutdown,
         Timeout,
     }
@@ -318,7 +319,7 @@ mod standby_tests {
             match self.inner.script.borrow_mut().pop_front() {
                 None | Some(ScriptItem::Shutdown) => CommandPoll::Command(RuntimeCommand::Shutdown),
                 Some(ScriptItem::Timeout) => CommandPoll::Timeout,
-                Some(ScriptItem::Cmd(command)) => {
+                Some(ScriptItem::Cmd(command)) | Some(ScriptItem::CmdAfter(_, command)) => {
                     let (tx, rx) = mpsc::sync_channel(1);
                     self.pending_rx.borrow_mut().push(rx);
                     CommandPoll::Command(RuntimeCommand::Control { command, reply: tx })
@@ -335,6 +336,12 @@ mod standby_tests {
                     CommandPoll::Timeout
                 }
                 Some(ScriptItem::Cmd(command)) => {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    self.pending_rx.borrow_mut().push(rx);
+                    CommandPoll::Command(RuntimeCommand::Control { command, reply: tx })
+                }
+                Some(ScriptItem::CmdAfter(elapsed, command)) => {
+                    self.inner.elapsed.set(self.inner.elapsed.get() + elapsed);
                     let (tx, rx) = mpsc::sync_channel(1);
                     self.pending_rx.borrow_mut().push(rx);
                     CommandPoll::Command(RuntimeCommand::Control { command, reply: tx })
@@ -423,9 +430,9 @@ mod standby_tests {
             ScriptItem::Cmd(ControlCommand::Start),
             // Click 1 hold
             ScriptItem::Timeout,
-            // SpeedUp arrives during inter-click wait (100ms -> 80ms)
-            ScriptItem::Cmd(ControlCommand::SpeedUp),
-            // New 80ms wait completes
+            // SpeedUp arrives 50ms after click start (100ms -> 80ms).
+            ScriptItem::CmdAfter(Duration::from_millis(50), ControlCommand::SpeedUp),
+            // Only 25ms remain until the 80ms deadline anchored to click start.
             ScriptItem::Timeout,
             // Click 2 hold
             ScriptItem::Timeout,
@@ -445,7 +452,7 @@ mod standby_tests {
                 Event::Shutdown,
             ]
         );
-        // Waits recorded: 5ms (hold1), 95ms (interrupted by SpeedUp), 80ms (new deadline), 5ms (hold2), 75ms (interrupted by Shutdown)
+        // The deadline remains anchored to click start; the remaining wait is 25ms.
         assert_eq!(
             &*clock.inner.waits.borrow(),
             &[
@@ -466,7 +473,7 @@ mod standby_tests {
             // SpeedUp arrives during 5ms hold, then remaining hold completes
             ScriptItem::Cmd(ControlCommand::SpeedUp),
             ScriptItem::Timeout,
-            // Next wait is 80ms (not 100ms), then Shutdown
+            // Only 75ms remain because the 5ms hold already counts toward the interval.
             ScriptItem::Shutdown,
         ]);
         let cfg = config(MouseButton::Left, 100, None);
@@ -482,7 +489,7 @@ mod standby_tests {
         );
         let waits = clock.inner.waits.borrow();
         assert_eq!(waits[0], HOLD_DURATION);
-        assert_eq!(*waits.last().unwrap(), Duration::from_millis(80));
+        assert_eq!(*waits.last().unwrap(), Duration::from_millis(75));
     }
 
     #[test]
