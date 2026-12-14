@@ -289,21 +289,30 @@ fn button_str(button: MouseButton) -> &'static str {
 
 fn format_duration(d: Duration) -> String {
     let nanos = d.as_nanos();
-    if nanos % 1_000_000_000 == 0 && !d.is_zero() {
-        format!("{}s", d.as_secs())
-    } else if nanos % 1_000_000 == 0 {
-        format!("{}ms", d.as_millis())
-    } else if nanos % 1_000 == 0 {
-        format!("{}us", d.as_micros())
+
+    if nanos >= 1_000_000_000 {
+        format_scaled_duration(nanos, 1_000_000_000, "s")
+    } else if nanos >= 1_000_000 {
+        format_scaled_duration(nanos, 1_000_000, "ms")
+    } else if nanos >= 1_000 {
+        format_scaled_duration(nanos, 1_000, "µs")
     } else {
-        let whole_micros = nanos / 1_000;
-        let fractional_nanos = nanos % 1_000;
-        let fractional = format!("{fractional_nanos:03}");
-        format!(
-            "{}.{}us",
-            whole_micros,
-            fractional.trim_end_matches('0')
-        )
+        format!("{nanos} ns")
+    }
+}
+
+/// Formats a duration to at most three decimal places, trimming trailing zeros.
+/// Rounding is performed using integer arithmetic to avoid floating-point drift.
+fn format_scaled_duration(nanos: u128, unit_nanos: u128, unit: &str) -> String {
+    let thousandths = (nanos * 1_000 + unit_nanos / 2) / unit_nanos;
+    let whole = thousandths / 1_000;
+    let fraction = thousandths % 1_000;
+
+    if fraction == 0 {
+        format!("{whole} {unit}")
+    } else {
+        let fractional = format!("{fraction:03}");
+        format!("{whole}.{} {unit}", fractional.trim_end_matches('0'))
     }
 }
 
@@ -318,6 +327,15 @@ mod tests {
             count: None,
             delay: Duration::ZERO,
         }
+    }
+
+    #[test]
+    fn format_duration_uses_human_readable_units() {
+        assert_eq!(format_duration(Duration::from_nanos(284_217_600)), "284.218 ms");
+        assert_eq!(format_duration(Duration::from_millis(100)), "100 ms");
+        assert_eq!(format_duration(Duration::from_millis(1_250)), "1.25 s");
+        assert_eq!(format_duration(Duration::from_micros(250)), "250 µs");
+        assert_eq!(format_duration(Duration::from_nanos(10)), "10 ns");
     }
 
     #[test]
