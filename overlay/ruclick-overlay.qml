@@ -12,61 +12,120 @@ ShellRoot {
         if (isNaN(raw)) return 0.85
         return Math.max(0.1, Math.min(1.0, raw))
     }
-    readonly property string ruclickBin: Quickshell.env("RUCLICK_BIN") || "ruclick"
+    readonly property string socketPath: {
+        var runtimeDir = Quickshell.env("XDG_RUNTIME_DIR") || ""
+        return runtimeDir.length > 0 ? runtimeDir + "/ruclick/control.sock" : ""
+    }
 
     property string stateText: "standby"
     property string buttonText: "left"
-    property string intervalText: "100ms"
+    property string intervalText: "100 ms"
     property string speedText: "10.00/s"
     property string countText: "unlimited"
     property string clicksText: "0"
     property bool connected: false
 
-    function parseStatus(output) {
-        var lines = output.trim().split("\n")
-        for (var i = 0; i < lines.length; i++) {
-            var line = lines[i].trim()
-            var idx = line.indexOf(":")
-            if (idx < 0) continue
-            var key = line.slice(0, idx).trim()
-            var val = line.slice(idx + 1).trim()
-            if (key === "state") root.stateText = val
-            else if (key === "button") root.buttonText = val
-            else if (key === "interval") root.intervalText = val
-            else if (key === "speed") root.speedText = val.replace(" clicks/s (theoretical)", "/s")
-            else if (key === "count") root.countText = val
-            else if (key === "clicks") root.clicksText = val
+    function formatInterval(nanoseconds) {
+        var ns = Number(nanoseconds)
+        if (!isFinite(ns) || ns < 0) return "unknown"
+
+        var value
+        var unit
+        if (ns >= 1000000000) {
+            value = ns / 1000000000
+            unit = "s"
+        } else if (ns >= 1000000) {
+            value = ns / 1000000
+            unit = "ms"
+        } else if (ns >= 1000) {
+            value = ns / 1000
+            unit = "µs"
+        } else {
+            return Math.round(ns) + " ns"
         }
+
+        return Number(value.toFixed(3)).toString() + " " + unit
+    }
+
+    function parseStatus(line) {
+        var trimmed = line.trim()
+        if (trimmed.indexOf("OK ") !== 0) {
+            if (trimmed.indexOf("ERR ") === 0) {
+                root.stateText = "ERROR"
+                root.connected = true
+            }
+            return
+        }
+
+        var fields = {}
+        var tokens = trimmed.slice(3).split(/\s+/)
+        for (var i = 0; i < tokens.length; i++) {
+            var pair = tokens[i].split("=")
+            if (pair.length === 2) fields[pair[0]] = pair[1]
+        }
+
+        if (!fields.state || !fields.button || !fields.interval_ns) return
+
+        var intervalNs = Number(fields.interval_ns)
+        root.stateText = fields.state
+        root.buttonText = fields.button
+        root.intervalText = root.formatInterval(fields.interval_ns)
+        root.speedText = intervalNs > 0
+            ? (1000000000 / intervalNs).toFixed(2) + "/s"
+            : "0.00/s"
+        root.countText = fields.count || "unlimited"
+        root.clicksText = fields.clicks || "0"
         root.connected = true
     }
 
-    Process {
-        id: statusProc
-        command: [root.ruclickBin, "control", "status"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                if (this.text && this.text.trim().length > 0) {
-                    root.parseStatus(this.text)
-                }
+    function requestStatus() {
+        if (!statusSocket.connected) return
+        statusSocket.write("STATUS\n")
+        statusSocket.flush()
+    }
+
+    Socket {
+        id: statusSocket
+        path: root.socketPath
+        connected: false
+
+        parser: SplitParser {
+            splitMarker: "\n"
+            onRead: function(data) {
+                root.parseStatus(data)
             }
         }
-        onExited: function(exitCode, exitStatus) {
-            if (exitCode !== 0) {
-                root.connected = false
-            }
+
+        onConnectedChanged: {
+            root.connected = connected
+            if (connected) root.requestStatus()
+        }
+
+        onError: function(error) {
+            root.connected = false
+            connected = false
         }
     }
 
     Timer {
-        interval: 120
-        running: true
+        interval: 250
+        running: root.connected
+        repeat: true
+        onTriggered: root.requestStatus()
+    }
+
+    Timer {
+        interval: 1000
+        running: !root.connected && root.socketPath.length > 0
         repeat: true
         triggeredOnStart: true
         onTriggered: {
-            if (!statusProc.running) {
-                statusProc.running = true
-            }
+            if (!statusSocket.connected) statusSocket.connected = true
         }
+    }
+
+    Component.onCompleted: {
+        if (socketPath.length > 0) statusSocket.connected = true
     }
 
     PanelWindow {
