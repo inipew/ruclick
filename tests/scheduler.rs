@@ -514,4 +514,111 @@ mod standby_tests {
         );
         assert_eq!(*backend.events.last().unwrap(), Event::Shutdown);
     }
+
+    #[test]
+    fn stop_during_hold_defers_reply_until_after_release() {
+        struct VerifyReplyAfterRelease {
+            stop_rx: mpsc::Receiver<ControlResponse>,
+            events: Vec<Event>,
+        }
+
+        impl InputBackend for VerifyReplyAfterRelease {
+            fn press(&mut self, button: MouseButton) -> Result<(), RuclickError> {
+                self.events.push(Event::Press(button));
+                Ok(())
+            }
+
+            fn release(&mut self, button: MouseButton) -> Result<(), RuclickError> {
+                // Reply must NOT have been sent before release() executes.
+                assert!(
+                    matches!(self.stop_rx.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                    "Stop reply was sent before backend.release() completed"
+                );
+                self.events.push(Event::Release(button));
+                Ok(())
+            }
+
+            fn shutdown(&mut self) -> Result<(), RuclickError> {
+                self.events.push(Event::Shutdown);
+                Ok(())
+            }
+        }
+
+        let (stop_tx, stop_rx) = mpsc::sync_channel(1);
+        let mut backend = VerifyReplyAfterRelease {
+            stop_rx,
+            events: Vec::new(),
+        };
+
+        let (start_tx, _start_rx) = mpsc::sync_channel(1);
+
+        struct HoldStopClock {
+            origin: Instant,
+            elapsed: Cell<Duration>,
+            step: Cell<usize>,
+            start_tx: Option<mpsc::SyncSender<ControlResponse>>,
+            stop_tx: Option<mpsc::SyncSender<ControlResponse>>,
+        }
+
+        impl CommandClock for HoldStopClock {
+            fn now(&self) -> Instant {
+                self.origin + self.elapsed.get()
+            }
+
+            fn recv(&self) -> CommandPoll {
+                let s = self.step.get();
+                self.step.set(s + 1);
+                if s == 0 {
+                    CommandPoll::Command(RuntimeCommand::Control {
+                        command: ControlCommand::Start,
+                        reply: self.start_tx.as_ref().unwrap().clone(),
+                    })
+                } else {
+                    CommandPoll::Command(RuntimeCommand::Shutdown)
+                }
+            }
+
+            fn recv_timeout(&self, timeout: Duration) -> CommandPoll {
+                let s = self.step.get();
+                self.step.set(s + 1);
+                if s == 1 {
+                    // Stop arrives during the 5ms hold.
+                    CommandPoll::Command(RuntimeCommand::Control {
+                        command: ControlCommand::Stop,
+                        reply: self.stop_tx.as_ref().unwrap().clone(),
+                    })
+                } else {
+                    self.elapsed.set(self.elapsed.get() + timeout);
+                    CommandPoll::Timeout
+                }
+            }
+        }
+
+        let clock = HoldStopClock {
+            origin: Instant::now(),
+            elapsed: Cell::new(Duration::ZERO),
+            step: Cell::new(0),
+            start_tx: Some(start_tx),
+            stop_tx: Some(stop_tx),
+        };
+        let cfg = config(MouseButton::Left, 100, None);
+
+        run_standby_session(&cfg, &mut backend, &clock).unwrap();
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::Press(MouseButton::Left),
+                Event::Release(MouseButton::Left),
+                Event::Shutdown,
+            ]
+        );
+        let stop_reply = backend
+            .stop_rx
+            .try_recv()
+            .expect("Stop reply should be sent after release()");
+        assert!(matches!(
+            stop_reply,
+            ControlResponse::Ok(s) if s.state == RuntimeState::Standby && s.clicks == 1
+        ));
+    }
 }

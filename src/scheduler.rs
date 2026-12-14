@@ -5,7 +5,9 @@ use crate::config::{ClickConfig, HOLD_DURATION};
 use crate::controller::{CancelSignal, WaitOutcome};
 use crate::error::RuclickError;
 use crate::input::InputBackend;
-use crate::runtime::{RuntimeCommand, RuntimeController, RuntimeState};
+use crate::runtime::{
+    ControlCommand, ControlResponse, RuntimeCommand, RuntimeController, RuntimeState,
+};
 
 /// Minimal monotonic clock and cancellable wait abstraction for deterministic testing.
 pub trait Clock {
@@ -192,15 +194,15 @@ impl CommandClock for MpscClock {
 
 enum HoldResult {
     Completed,
-    Stopped,
+    Stopped(Vec<std::sync::mpsc::SyncSender<ControlResponse>>),
     Shutdown,
 }
 
 /// Waits for `duration` while processing incoming control commands.
 ///
 /// If `allow_state_change` is `false` (e.g., during the 5ms hold), `Stop` is recorded
-/// without interrupting the hold early so `release()` completes normally; speed/status
-/// commands are still answered immediately.
+/// and its reply sender is deferred so `release()` completes before the client receives `OK`;
+/// speed/status commands are still answered immediately.
 fn wait_for_duration_with_commands<C: CommandClock>(
     clock: &C,
     runtime: &mut RuntimeController,
@@ -215,25 +217,52 @@ fn wait_for_duration_with_commands<C: CommandClock>(
         RuclickError::InvalidDuration("wait duration overflows monotonic clock".to_string())
     })?;
     let mut interval_changed = false;
+    let mut deferred_stops = Vec::new();
 
     loop {
         let now = clock.now();
         if now >= deadline {
-            return Ok((HoldResult::Completed, interval_changed));
+            return if deferred_stops.is_empty() {
+                Ok((HoldResult::Completed, interval_changed))
+            } else {
+                Ok((HoldResult::Stopped(deferred_stops), interval_changed))
+            };
         }
 
         let remaining = deadline.saturating_duration_since(now);
         match clock.recv_timeout(remaining) {
-            CommandPoll::Timeout => return Ok((HoldResult::Completed, interval_changed)),
+            CommandPoll::Timeout => {
+                return if deferred_stops.is_empty() {
+                    Ok((HoldResult::Completed, interval_changed))
+                } else {
+                    Ok((HoldResult::Stopped(deferred_stops), interval_changed))
+                };
+            }
             CommandPoll::Disconnected => {
                 runtime.request_shutdown();
+                for reply in deferred_stops {
+                    let _ = reply.send(ControlResponse::Err {
+                        reason: "shutting_down".to_string(),
+                    });
+                }
                 return Ok((HoldResult::Shutdown, interval_changed));
             }
             CommandPoll::Command(RuntimeCommand::Shutdown) => {
                 runtime.request_shutdown();
+                for reply in deferred_stops {
+                    let _ = reply.send(ControlResponse::Err {
+                        reason: "shutting_down".to_string(),
+                    });
+                }
                 return Ok((HoldResult::Shutdown, interval_changed));
             }
             CommandPoll::Command(RuntimeCommand::Control { command, reply }) => {
+                if !allow_state_change && command == ControlCommand::Stop {
+                    runtime.apply_command(ControlCommand::Stop);
+                    deferred_stops.push(reply);
+                    continue;
+                }
+
                 let prev_interval = runtime.interval();
                 let resp = runtime.apply_command(command);
                 let _ = reply.send(resp);
@@ -246,7 +275,7 @@ fn wait_for_duration_with_commands<C: CommandClock>(
                 }
 
                 if runtime.state() == RuntimeState::Standby && allow_state_change {
-                    return Ok((HoldResult::Stopped, interval_changed));
+                    return Ok((HoldResult::Stopped(Vec::new()), interval_changed));
                 }
             }
         }
@@ -285,7 +314,7 @@ pub fn run_standby_session<B: InputBackend, C: CommandClock>(
                             )?;
                             match delay_res {
                                 HoldResult::Shutdown => break Ok(()),
-                                HoldResult::Stopped => continue 'outer,
+                                HoldResult::Stopped(_) => continue 'outer,
                                 HoldResult::Completed => {}
                             }
                         }
@@ -313,7 +342,7 @@ pub fn run_standby_session<B: InputBackend, C: CommandClock>(
                             )?;
                             match wait_res {
                                 HoldResult::Shutdown => break 'outer Ok(()),
-                                HoldResult::Stopped => continue 'outer,
+                                HoldResult::Stopped(_) => continue 'outer,
                                 HoldResult::Completed => {
                                     if speed_changed {
                                         deadline = clock
@@ -344,13 +373,29 @@ pub fn run_standby_session<B: InputBackend, C: CommandClock>(
                                 HOLD_DURATION,
                                 false,
                             )?;
-                        backend.release(config.button)?;
+                        let release_res = backend.release(config.button);
+                        if let Err(err) = release_res {
+                            if let HoldResult::Stopped(replies) = hold_res {
+                                for reply in replies {
+                                    let _ = reply.send(ControlResponse::Err {
+                                        reason: "release_failed".to_string(),
+                                    });
+                                }
+                            }
+                            return Err(err);
+                        }
                         clicks_in_run += 1;
                         runtime.record_click();
 
                         match hold_res {
                             HoldResult::Shutdown => break 'outer Ok(()),
-                            HoldResult::Stopped => continue 'outer,
+                            HoldResult::Stopped(replies) => {
+                                let resp = ControlResponse::Ok(runtime.status());
+                                for reply in replies {
+                                    let _ = reply.send(resp.clone());
+                                }
+                                continue 'outer;
+                            }
                             HoldResult::Completed => {
                                 if runtime.state() == RuntimeState::Standby {
                                     continue 'outer;

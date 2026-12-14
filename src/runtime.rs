@@ -75,11 +75,12 @@ impl RuntimeStatus {
             None => "unlimited".to_string(),
         };
         format!(
-            "OK state={} button={} interval_ms={} interval_us={} count={} clicks={}",
+            "OK state={} button={} interval_ms={} interval_us={} interval_ns={} count={} clicks={}",
             self.state.as_str(),
             button_str(self.button),
             self.interval.as_millis(),
             self.interval.as_micros(),
+            self.interval.as_nanos(),
             count,
             self.clicks
         )

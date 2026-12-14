@@ -1,7 +1,7 @@
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU64;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,6 +66,7 @@ pub fn resolve_socket_path() -> Result<PathBuf, RuclickError> {
 /// Unix domain socket control server for `ruclick start --standby`.
 pub struct ControlServer {
     socket_path: PathBuf,
+    socket_identity: (u64, u64),
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -115,6 +116,15 @@ impl ControlServer {
             ))
         })?;
 
+        let sock_meta = fs::symlink_metadata(&socket_path).map_err(|e| {
+            let _ = fs::remove_file(&socket_path);
+            RuclickError::IpcServerFailed(format!(
+                "failed to inspect bound socket '{}': {e}",
+                socket_path.display()
+            ))
+        })?;
+        let socket_identity = (sock_meta.dev(), sock_meta.ino());
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = stop_flag.clone();
         let join_handle = thread::Builder::new()
@@ -127,6 +137,7 @@ impl ControlServer {
 
         Ok(Self {
             socket_path,
+            socket_identity,
             stop_flag,
             join_handle: Some(join_handle),
         })
@@ -136,7 +147,8 @@ impl ControlServer {
         &self.socket_path
     }
 
-    /// Stops accepting new connections, joins the listener thread, and removes the socket.
+    /// Stops accepting new connections, joins the listener thread, and removes the socket
+    /// only if it still matches this instance's `(dev, ino)` identity.
     pub fn shutdown(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         // Wake the blocking `accept()` call.
@@ -146,6 +158,7 @@ impl ControlServer {
         }
         if let Ok(meta) = fs::symlink_metadata(&self.socket_path)
             && meta.file_type().is_socket()
+            && (meta.dev(), meta.ino()) == self.socket_identity
         {
             let _ = fs::remove_file(&self.socket_path);
         }
@@ -303,6 +316,7 @@ fn parse_wire_response(line: &str) -> Result<ControlResponse, RuclickError> {
     if let Some(rest) = trimmed.strip_prefix("OK ") {
         let mut state = None;
         let mut button = None;
+        let mut interval_ns = None;
         let mut interval_us = None;
         let mut count = None;
         let mut clicks = 0u64;
@@ -326,6 +340,13 @@ fn parse_wire_response(line: &str) -> Result<ControlResponse, RuclickError> {
                             _ => None,
                         };
                     }
+                    "interval_ns" => {
+                        interval_ns = v.parse::<u128>().ok().and_then(|ns| {
+                            let secs = u64::try_from(ns / 1_000_000_000).ok()?;
+                            let subsec = (ns % 1_000_000_000) as u32;
+                            Some(Duration::new(secs, subsec))
+                        });
+                    }
                     "interval_us" => {
                         interval_us = v.parse::<u64>().ok().map(Duration::from_micros);
                     }
@@ -344,8 +365,9 @@ fn parse_wire_response(line: &str) -> Result<ControlResponse, RuclickError> {
             }
         }
 
+        let interval = interval_ns.or(interval_us);
         if let (Some(state), Some(button), Some(interval), Some(count)) =
-            (state, button, interval_us, count)
+            (state, button, interval, count)
         {
             return Ok(ControlResponse::Ok(RuntimeStatus {
                 state,

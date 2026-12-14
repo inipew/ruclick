@@ -245,3 +245,53 @@ fn client_fails_clearly_when_server_not_running() {
     let err = send_control_command_at(&tmp.socket_path(), ControlCommand::Status).unwrap_err();
     assert!(matches!(err, RuclickError::IpcClientFailed(_)));
 }
+
+#[test]
+fn interval_preserves_sub_microsecond_nanosecond_precision() {
+    let tmp = TempDirGuard::new("nanos");
+    let sock_path = tmp.socket_path();
+
+    let (tx, rx) = mpsc::channel();
+    let mut server = ControlServer::bind_at(sock_path.clone(), tx.clone()).unwrap();
+
+    let cfg = ClickConfig {
+        button: MouseButton::Left,
+        interval: Duration::from_micros(15_001),
+        count: None,
+        delay: Duration::ZERO,
+    };
+    let worker = thread::spawn(move || {
+        let mut backend = NoopBackend;
+        run_standby_session(&cfg, &mut backend, &MpscClock::new(rx)).unwrap();
+    });
+
+    // 15_001_000ns * 4 / 5 = 12_000_800ns (12000.8us)
+    let resp = send_control_command_at(&sock_path, ControlCommand::SpeedUp).unwrap();
+    assert!(matches!(
+        resp,
+        ControlResponse::Ok(s) if s.interval == Duration::from_nanos(12_000_800)
+    ));
+
+    tx.send(RuntimeCommand::Shutdown).unwrap();
+    worker.join().unwrap();
+    server.shutdown();
+}
+
+#[test]
+fn shutdown_does_not_unlink_socket_replaced_by_another_inode() {
+    let tmp = TempDirGuard::new("inode");
+    let sock_path = tmp.socket_path();
+
+    let (tx, _rx) = mpsc::channel();
+    let mut server = ControlServer::bind_at(sock_path.clone(), tx).unwrap();
+
+    // Simulate another socket taking over the same path with a new inode.
+    fs::remove_file(&sock_path).unwrap();
+    let _replacement = UnixListener::bind(&sock_path).unwrap();
+
+    server.shutdown();
+    assert!(
+        sock_path.exists(),
+        "shutdown must not remove a socket belonging to a different inode"
+    );
+}
